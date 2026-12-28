@@ -97,6 +97,8 @@ function describe(item: CouponItem, discount: number, base: number): string {
  */
 function selectCoupons(items: CouponItem[], base: number): AppliedCoupon[] {
   const candidates = items
+    // ADR-4：店铺券即使被误标成平台券类型，只要 scope=shop 也一律不参与券后价。
+    .filter((item) => item.scope !== 'shop')
     .filter((item) => PLATFORM_COUPON_ORDER.includes(item.type))
     .map((item) => ({ item, discount: couponDiscount(item, base) }))
     .filter((entry) => entry.discount > 0);
@@ -164,6 +166,8 @@ export function estimatePersonalizedPrice(input: EstimateInput): PersonalizedPri
 
   const usable = wallet.items
     .filter((item) => !EXCLUDED_COUPON_TYPES.includes(item.type))
+    // ADR-4：`scope === 'shop'` 的券无论 type 标成什么都不得计入券后价。
+    .filter((item) => item.scope !== 'shop')
     .filter((item) => isUsable(item, now));
   const applied = selectCoupons(usable, baseline.subsidyPrice);
 

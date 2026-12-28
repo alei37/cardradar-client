@@ -29,6 +29,26 @@ interface FakeClaimCandidate {
   text: string;
   cardText: string;
   selector: string;
+  cardSelector?: string;
+}
+
+interface FakeClickEffect {
+  buttonText?: string;
+  cardSelector?: string;
+  cardText?: string;
+  bodyText?: string;
+}
+
+class FakeFrame {
+  constructor(public textValue = '') {}
+
+  async text(): Promise<string> {
+    return this.textValue;
+  }
+
+  async content(): Promise<string> {
+    return `<body>${this.textValue}</body>`;
+  }
 }
 
 class FakePage implements DesktopPage {
@@ -40,11 +60,24 @@ class FakePage implements DesktopPage {
   price: { listPrice: number | null; subsidyPrice: number | null; variantKey: string | null } | null = null;
   clicks: string[] = [];
   gotoCalls: string[] = [];
+  /** 元素选择器 → 实时 innerText（模拟 DOM 复用导致文案变化）。 */
+  elementTexts: Record<string, string> = {};
+  /** 点击后的 DOM 变化（模拟按钮 / 卡片被替换成已领取状态或弹失败 toast）。 */
+  clickEffects: Record<string, FakeClickEffect> = {};
+  framesList: FakeFrame[] = [];
+  verificationWidgets: string[] = [];
+  gotoDelayMs = 0;
+  activeGotos = 0;
+  maxConcurrentGotos = 0;
   closed = false;
 
   async goto(url: string): Promise<void> {
+    this.activeGotos += 1;
+    this.maxConcurrentGotos = Math.max(this.maxConcurrentGotos, this.activeGotos);
+    if (this.gotoDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.gotoDelayMs));
     this.urlValue = url;
     this.gotoCalls.push(url);
+    this.activeGotos -= 1;
   }
 
   url(): string {
@@ -62,6 +95,8 @@ class FakePage implements DesktopPage {
     else if (name === 'cardradarCollectCouponCards') value = this.couponCards;
     else if (name === 'cardradarCollectClaimCandidates') value = this.candidates;
     else if (name === 'cardradarReadPriceBaseline') value = this.price;
+    else if (name === 'cardradarDetectVerificationWidgets') value = this.verificationWidgets;
+    else if (name === 'cardradarReadElementText') value = this.elementTexts[String(_args[0])] ?? '';
     return value as T;
   }
 
@@ -72,6 +107,13 @@ class FakePage implements DesktopPage {
 
   async click(selector: string): Promise<void> {
     this.clicks.push(selector);
+    const effect = this.clickEffects[selector];
+    if (!effect) return;
+    if (effect.buttonText !== undefined) this.elementTexts[selector] = effect.buttonText;
+    if (effect.cardSelector && effect.cardText !== undefined) {
+      this.elementTexts[effect.cardSelector] = effect.cardText;
+    }
+    if (effect.bodyText !== undefined) this.bodyText = effect.bodyText;
   }
 
   setDefaultTimeout(_timeout: number): void {}
@@ -87,6 +129,10 @@ class FakePage implements DesktopPage {
   async waitForSelector(_selector: string): Promise<unknown> {
     return true;
   }
+
+  frames(): FakeFrame[] {
+    return this.framesList;
+  }
 }
 
 class FakeBrowser implements DesktopBrowser {
@@ -94,12 +140,14 @@ class FakeBrowser implements DesktopBrowser {
   cookieJar: DesktopBrowserCookie[] = [];
   deletedCookieNames: string[] = [];
   closed = false;
+  failCookies = false;
 
   async newPage(): Promise<DesktopPage> {
     return this.page;
   }
 
   async cookies(): Promise<DesktopBrowserCookie[]> {
+    if (this.failCookies) throw new Error('CDP session closed');
     return [...this.cookieJar];
   }
 
@@ -241,6 +289,20 @@ test('unsafe payment / order / cart / points buttons are rejected and free claim
   assert.equal(isSafeFreeClaimButton('去使用'), false);
   assert.equal(isSafeFreeClaimButton('立即领取 支付'), false);
   assert.equal(isSafeFreeClaimButton('立即领取并下单'), false);
+  // P0-2：付费会员 / 订阅类入口即使在「领取」语境里也必须拦掉。
+  for (const text of [
+    '开通省钱月卡',
+    '立即开通',
+    '免费试用 7 天',
+    '领取体验卡',
+    '自动扣费 9.9',
+    '月卡专享 立即领取',
+    '续费享 8 折',
+  ]) {
+    assert.equal(isUnsafeClaimButton(text), true, `订阅类入口应拦截：${text}`);
+    assert.equal(isSafeFreeClaimButton(text), false, `订阅类入口不应放行：${text}`);
+  }
+  assert.equal(isSafeFreeClaimButton('立即领取'), true, '普通免费券不应被订阅规则误伤');
   assert.equal(isSafeFreeClaimButton(''), false);
 });
 
@@ -261,6 +323,30 @@ test('detectVerificationPage recognizes verification URLs and texts', () => {
   });
   // “验证码登录”是登录方式，不应误判为需要人工完成验证码。
   assert.deepEqual(detectVerificationPage('https://mobile.yangkeduo.com/', '验证码登录'), {
+    needVerify: false,
+    reason: null,
+  });
+  // P0-3 第一层：覆盖 /verify、/captcha、/risk 三类路由。
+  assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/verify.html', '').needVerify, true);
+  assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/verify.html', '').reason, 'risk_control');
+  assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/captcha', '').reason, 'captcha');
+  assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/risk/check', '').reason, 'risk_control');
+  assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/psnl_verification', '').reason, 'risk_control');
+  // 第二 / 三层：子 frame 文本与 DOM 指纹。
+  assert.deepEqual(detectVerificationPage('https://mobile.yangkeduo.com/coupon_center.html', '', ['请拖动滑块完成拼贴']), {
+    needVerify: true,
+    reason: 'slider',
+  });
+  assert.equal(
+    detectVerificationPage('https://mobile.yangkeduo.com/coupon_center.html', '', ['verification-widget:#nc_1_wrapper']).reason,
+    'slider',
+  );
+  assert.equal(
+    detectVerificationPage('https://mobile.yangkeduo.com/coupon_center.html', '', ['verification-widget:[class*="captcha"]'])
+      .reason,
+    'captcha',
+  );
+  assert.deepEqual(detectVerificationPage('https://mobile.yangkeduo.com/coupon_center.html', '暂无优惠券', []), {
     needVerify: false,
     reason: null,
   });
@@ -436,9 +522,21 @@ test('desktop adapter completes offline login, wallet sync, safe claim, verifica
     // 5. 安全领取免费券：只点击通过白名单且不在禁区内的按钮
     page.couponCards = [];
     page.candidates = [
-      { text: '立即领取', cardText: '满300减50 立即领取', selector: 'button.claim-safe' },
+      {
+        text: '立即领取',
+        cardText: '满300减50 立即领取',
+        selector: 'button.claim-safe',
+        cardSelector: '[data-cardradar-card-0="1"]',
+      },
     ];
     page.bodyText = '优惠券';
+    page.elementTexts['button.claim-safe'] = '立即领取';
+    page.elementTexts['[data-cardradar-card-0="1"]'] = '满300减50 立即领取';
+    page.clickEffects['button.claim-safe'] = {
+      buttonText: '已领取',
+      cardSelector: '[data-cardradar-card-0="1"]',
+      cardText: '满300减50 去使用',
+    };
     const claimResult = await adapter.claimCoupon('brand_subsidy_activity', coupon.id);
     assert.equal(claimResult.ok, true);
     if (!claimResult.ok) throw new Error('claimCoupon 应成功');
@@ -519,6 +617,9 @@ test('desktop adapter completes offline login, wallet sync, safe claim, verifica
     assert.equal(logout.ok, true);
     assert.equal(browser.deletedCookieNames.includes('PDDAccessToken'), true);
     assert.equal(browser.cookieJar.length, 0);
+    // P1：登出必须关掉无头浏览器并释放 ProfileLock，避免残留进程占着 Profile。
+    assert.equal(browser.closed, true);
+    assert.equal(fs.existsSync(path.join(profileDir, 'profile.lock')), false);
     const afterLogout = await adapter.getSessionSnapshot();
     assert.equal(afterLogout.ok, true);
     if (afterLogout.ok) assert.equal(afterLogout.value.state, 'IDLE');
@@ -655,6 +756,245 @@ test('adapter reports PROFILE_LOCKED when another adapter holds the profile lock
   } finally {
     await adapterA.dispose();
     await adapterB.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * 建一个已登录（含登录 Cookie）的离线适配器，供 P0-1 / P0-2 / P0-3 / P0-6 测试复用。
+ */
+async function createLoggedInHarness(options: { profileDir?: string; lockHeartbeatMs?: number } = {}) {
+  const profileDir = options.profileDir ?? tmpProfileDir();
+  const fake = createFakeLauncher();
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: fake.launcher,
+    env: {},
+    now: () => new Date('2026-12-28T00:00:00.000Z'),
+    ...(options.lockHeartbeatMs !== undefined ? { lockHeartbeatMs: options.lockHeartbeatMs } : {}),
+  });
+  const started = await adapter.startQrLogin();
+  if (!started.ok) throw new Error('startQrLogin 应成功');
+  const browser = fake.getBrowser();
+  browser.cookieJar.push({ name: 'PDDAccessToken', value: 'harness-token', domain: '.yangkeduo.com', path: '/' });
+  browser.page.bodyText = '优惠券';
+  return { adapter, fake, browser, page: browser.page, profileDir, sessionId: started.value.sessionId };
+}
+
+function claimCandidate(text: string, cardText: string, selector: string, cardSelector: string) {
+  return { text, cardText, selector, cardSelector };
+}
+
+test('P0-1 concurrent browser operations never drive the same page in parallel', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    page.gotoDelayMs = 15;
+    page.couponCards = ['满300减50 立即领取'];
+    const [first, second] = await Promise.all([
+      adapter.readCouponEntry('coupon_center'),
+      adapter.readCouponWallet(),
+    ]);
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.equal(page.maxConcurrentGotos, 1, '同一时刻只允许一个操作驱动 page');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-2 refuses to click when the live button text changed or turned into a paid entry', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    const couponId = parseCouponCardsFromText(['满300减50 立即领取'], 'coupon_center')[0]?.id ?? '';
+    assert.ok(couponId);
+    page.candidates = [
+      claimCandidate('立即领取', '满300减50 立即领取', 'button.reused', '[data-cardradar-card-0="1"]'),
+    ];
+    page.elementTexts['button.reused'] = '开通省钱月卡';
+    const unsafeLive = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(unsafeLive.ok, false);
+    if (!unsafeLive.ok) {
+      assert.equal(unsafeLive.error.code, 'PAGE_SHAPE_CHANGED');
+      assert.match(unsafeLive.error.message, /点击前/);
+    }
+    assert.deepEqual(page.clicks, [], '实时文案命中付费入口时绝不点击');
+
+    // 已领取 / DOM 被复用成别的状态同样拒绝点击。
+    page.elementTexts['button.reused'] = '已领取';
+    const reusedLive = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(reusedLive.ok, false);
+    if (!reusedLive.ok) assert.equal(reusedLive.error.code, 'PAGE_SHAPE_CHANGED');
+
+    // 元素直接消失（列表重建）也拒绝点击。
+    delete page.elementTexts['button.reused'];
+    const missingLive = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(missingLive.ok, false);
+    if (!missingLive.ok) assert.equal(missingLive.error.code, 'PAGE_SHAPE_CHANGED');
+    assert.deepEqual(page.clicks, []);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-6 post-click recheck returns failed (never claimed) on failure toast or missing success signal', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    const couponId = parseCouponCardsFromText(['满100减20 立即领取'], 'coupon_center')[0]?.id ?? '';
+    const selector = 'button.post-click';
+    const cardSelector = '[data-cardradar-card-0="1"]';
+    page.candidates = [claimCandidate('立即领取', '满100减20 立即领取', selector, cardSelector)];
+    page.elementTexts[selector] = '立即领取';
+    page.elementTexts[cardSelector] = '满100减20 立即领取';
+
+    // 失败 toast：即使点击成功执行，也必须判定 failed 且不返回券。
+    page.clickEffects[selector] = { bodyText: '优惠券 活动太火爆，请稍后再试' };
+    const failedByToast = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(failedByToast.ok, true);
+    if (!failedByToast.ok) throw new Error('claimCoupon 应返回结果对象');
+    assert.equal(failedByToast.value.status, 'failed');
+    assert.equal(failedByToast.value.coupon, null);
+    assert.match(failedByToast.value.message, /活动太火爆/);
+    assert.deepEqual(page.clicks, [selector]);
+
+    // 没有成功信号（按钮文案原样不动）：同样按失败处理。
+    page.clickEffects[selector] = { bodyText: '优惠券' };
+    const noSignal = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(noSignal.ok, true);
+    if (!noSignal.ok) throw new Error('claimCoupon 应返回结果对象');
+    assert.equal(noSignal.value.status, 'failed');
+    assert.equal(noSignal.value.coupon, null);
+
+    // 出现「已领取 / 去使用」成功信号才允许 claimed。
+    page.clickEffects[selector] = {
+      buttonText: '已领取',
+      cardSelector,
+      cardText: '满100减20 去使用',
+      bodyText: '优惠券 领取成功',
+    };
+    const confirmed = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(confirmed.ok, true);
+    if (!confirmed.ok) throw new Error('claimCoupon 应返回结果对象');
+    assert.equal(confirmed.value.status, 'claimed');
+    assert.equal(confirmed.value.coupon?.status, 'available');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-3 sub-frame / captcha widget fingerprints trigger NEED_VERIFY without clicking', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    const couponId = parseCouponCardsFromText(['满300减50 立即领取'], 'coupon_center')[0]?.id ?? '';
+    page.candidates = [claimCandidate('立即领取', '满300减50 立即领取', 'button.verify', '[data-cardradar-card-0="1"]')];
+    page.elementTexts['button.verify'] = '立即领取';
+    page.framesList = [new FakeFrame('请拖动滑块完成验证')];
+    const framed = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(framed.ok, false);
+    if (!framed.ok) assert.equal(framed.error.code, 'NEED_VERIFY');
+    assert.deepEqual(page.clicks, []);
+
+    const snapshot = await adapter.getSessionSnapshot();
+    if (snapshot.ok) {
+      assert.equal(snapshot.value.state, 'NEED_VERIFY');
+      assert.equal(snapshot.value.verifyReason, 'slider');
+    }
+
+    page.framesList = [];
+    page.bodyText = '优惠券';
+    page.verificationWidgets = ['#nc_1_wrapper'];
+    const widget = await adapter.readCouponEntry('coupon_center');
+    assert.equal(widget.ok, false);
+    if (!widget.ok) assert.equal(widget.error.code, 'NEED_VERIFY');
+    assert.deepEqual(page.clicks, []);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-3 cookie read failures are retryable and never misreported as NOT_LOGGED_IN', async () => {
+  const { adapter, browser, profileDir, sessionId } = await createLoggedInHarness();
+  try {
+    browser.failCookies = true;
+    const polled = await adapter.pollQrLogin(sessionId);
+    assert.equal(polled.ok, false);
+    if (!polled.ok) {
+      assert.equal(polled.error.code, 'NETWORK');
+      assert.equal(polled.error.retryable, true);
+      assert.match(polled.error.message, /Cookie/);
+    }
+    const wallet = await adapter.readCouponWallet();
+    assert.equal(wallet.ok, false);
+    if (!wallet.ok) {
+      assert.equal(wallet.error.code, 'NETWORK');
+      assert.notEqual(wallet.error.code, 'NOT_LOGGED_IN');
+    }
+    browser.failCookies = false;
+    const recovered = await adapter.pollQrLogin(sessionId);
+    assert.equal(recovered.ok, true);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-4 heartbeat lock loss closes the browser and blocks every later operation', async () => {
+  const profileDir = tmpProfileDir();
+  const fake = createFakeLauncher();
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: fake.launcher,
+    env: {},
+    lockHeartbeatMs: 20,
+  });
+  try {
+    const started = await adapter.startQrLogin();
+    assert.equal(started.ok, true);
+    const browser = fake.getBrowser();
+    browser.cookieJar.push({ name: 'PDDAccessToken', value: 'lost-lock-token', domain: '.yangkeduo.com', path: '/' });
+
+    // 模拟锁被其它进程抢走：改写锁文件的 token，心跳续租必然失败。
+    const lockPath = path.join(profileDir, 'profile.lock');
+    const lockInfo = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token: string };
+    lockInfo.token = 'another-process-token';
+    fs.writeFileSync(lockPath, JSON.stringify(lockInfo), 'utf8');
+
+    for (let attempt = 0; attempt < 100 && !browser.closed; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(browser.closed, true, '失锁后必须立刻关闭浏览器释放资源');
+
+    const wallet = await adapter.readCouponWallet();
+    assert.equal(wallet.ok, false);
+    if (!wallet.ok) {
+      assert.equal(wallet.error.code, 'PROFILE_LOCKED');
+      assert.equal(wallet.error.retryable, true);
+    }
+    const entry = await adapter.readCouponEntry('coupon_center');
+    assert.equal(entry.ok, false);
+    if (!entry.ok) assert.equal(entry.error.code, 'PROFILE_LOCKED');
+    assert.equal(fake.launches.length, 1, '失锁后绝不允许重新拉起 Chromium');
+    assert.deepEqual(browser.page.clicks, []);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('logout closes the headless browser and releases the profile lock', async () => {
+  const { adapter, browser, profileDir } = await createLoggedInHarness();
+  try {
+    assert.equal(fs.existsSync(path.join(profileDir, 'profile.lock')), true);
+    const logout = await adapter.logout();
+    assert.equal(logout.ok, true);
+    assert.equal(browser.closed, true);
+    assert.equal(browser.cookieJar.length, 0);
+    assert.equal(fs.existsSync(path.join(profileDir, 'profile.lock')), false);
+  } finally {
+    await adapter.dispose();
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
 });

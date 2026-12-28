@@ -512,6 +512,27 @@ function presetCoupon(kind: 'v3-300-50' | 'points-200-30' | 'subsidy-85' | 'chec
   };
 }
 
+/**
+ * 二维码倒计时单独成组件：每秒只重渲染这一行数字，
+ * 不再把 3000 行的工作台整页打回重新渲染。
+ */
+function QrCountdown({ expiresAt, active }: { expiresAt: string; active: boolean }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!active || !expiresAt) return undefined;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active, expiresAt]);
+
+  const deadline = Date.parse(expiresAt);
+  const secondsLeft = Number.isFinite(deadline)
+    ? Math.max(0, Math.ceil((deadline - now) / 1000))
+    : 0;
+  return <b>{secondsLeft}</b>;
+}
+
 export function WorkbenchPage() {
   useDocumentTitle('本地工作台 · CardRadar 桌面端');
   const [token, setToken] = useState<string>(() => readBootstrapToken());
@@ -523,6 +544,9 @@ export function WorkbenchPage() {
   const [games, setGames] = useState<GameWithPrice[]>([]);
   const [collection, setCollection] = useState<CollectionResponse | null>(null);
   const [activeEntryId, setActiveEntryId] = useState('');
+  // 立体展台默认不挂载：WebGL 上下文 + 贴图初始化要吃掉十几 MB，
+  // 打开工作台只做记账/查价时完全没必要付这笔代价。
+  const [stageExpanded, setStageExpanded] = useState(false);
   const [entryForm, setEntryForm] = useState<CollectionFormState>(() => emptyCollectionForm());
   const [alertConfig, setAlertConfig] = useState<AlertConfig | null>(null);
   const [alertDraft, setAlertDraft] = useState<AlertConfig | null>(null);
@@ -553,7 +577,6 @@ export function WorkbenchPage() {
   const [qrSession, setQrSession] = useState<QrLoginSession | null>(null);
   const [qrBusy, setQrBusy] = useState(false);
   const [qrError, setQrError] = useState('');
-  const [qrNow, setQrNow] = useState(() => Date.now());
   const [pddSyncBusy, setPddSyncBusy] = useState(false);
   const [claimEntries, setClaimEntries] = useState<ClaimEntry[]>(() =>
     CLAIM_ENTRY_OPTIONS.map((option) => option.value),
@@ -676,23 +699,17 @@ export function WorkbenchPage() {
     void loadClaimHistory();
   }, [loadClaimHistory]);
 
-  // 二维码还剩多少秒过期，每秒算一次。
-  useEffect(() => {
-    if (!qrSession) return;
-    if (qrSession.state !== 'QR_READY' && qrSession.state !== 'SCANNING') return;
-    setQrNow(Date.now());
-    const timer = window.setInterval(() => setQrNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [qrSession]);
-
   // 二维码出来后每 2.5 秒问一次登录结果，登录成功、过期或遇到验证就停。
+  // 依赖只取 sessionId / state 两个标量：轮询回来的新对象不会把定时器拆了重建。
   useEffect(() => {
-    if (!qrSession) return;
-    if (qrSession.state !== 'QR_READY' && qrSession.state !== 'SCANNING') return;
-    const sessionId = qrSession.sessionId;
+    const sessionId = qrSession?.sessionId;
+    const state = qrSession?.state;
+    if (state !== 'QR_READY' && state !== 'SCANNING') return;
     if (!sessionId) return;
     let cancelled = false;
     const poll = async () => {
+      // 页面不可见时跳过这一轮，省掉后台标签页的无谓请求。
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (qrPollBusyRef.current) return;
       qrPollBusyRef.current = true;
       try {
@@ -708,7 +725,6 @@ export function WorkbenchPage() {
             setQrError('');
             setClaimMessage('');
             setClaimHalted(false);
-            setQrNow(Date.now());
             await refreshStatus();
             await refreshWallet();
             await loadClaimHistory();
@@ -732,7 +748,7 @@ export function WorkbenchPage() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [qrSession, localFetch, refreshStatus, refreshWallet, loadClaimHistory]);
+  }, [qrSession?.sessionId, qrSession?.state, localFetch, refreshStatus, refreshWallet, loadClaimHistory]);
 
   const handleStartQr = async () => {
     setQrBusy(true);
@@ -744,7 +760,6 @@ export function WorkbenchPage() {
         error?: PddApiError;
       }>('/api/local/pdd/qr/start', { method: 'POST', body: JSON.stringify({}) });
       if (res.session) setQrSession(res.session);
-      setQrNow(Date.now());
       if (!res.ok) setQrError(res.error?.message ?? '二维码没生成出来，请稍后再试。');
     } catch (err) {
       setQrError(err instanceof Error ? err.message : '二维码没生成出来，请稍后再试。');
@@ -1639,9 +1654,6 @@ export function WorkbenchPage() {
   const pddNeedVerify = pddSessionState === 'NEED_VERIFY';
   const qrImage = qrSession?.qrImage ?? '';
   const qrShowImage = qrImage.startsWith('data:image/');
-  const qrSecondsLeft = qrSession
-    ? Math.max(0, Math.ceil((Date.parse(qrSession.expiresAt) - qrNow) / 1000))
-    : 0;
 
   return (
     <div className="workbench-page">
@@ -1873,14 +1885,24 @@ export function WorkbenchPage() {
                   {activeEntry ? `正在展示：${activeEntry.titleZh}` : '先看看目录 · 还没录入卡带'}
                 </span>
               </div>
-              {activeCabinetGame ? (
+              {!activeCabinetGame ? (
+                <p className="wb-empty">本地还没有卡带数据，点上面的「同步最新报价」。</p>
+              ) : stageExpanded ? (
                 <StageCard
                   game={activeCabinetGame}
                   variant="detail"
                   activeCardType={activeEntry?.cardType}
                 />
               ) : (
-                <p className="wb-empty">本地还没有卡带数据，点上面的「同步最新报价」。</p>
+                <button
+                  type="button"
+                  className="cabinet-stage-open"
+                  onClick={() => setStageExpanded(true)}
+                >
+                  <Boxes size={22} />
+                  <strong>点击展开 3D 展台</strong>
+                  <small>默认不初始化 WebGL，点开才加载 3D 模型和贴图，不点就不占显卡</small>
+                </button>
               )}
               {activeEntry ? (
                 <div className="cabinet-stage-info">
@@ -2747,7 +2769,12 @@ export function WorkbenchPage() {
                         : '打开拼多多 App 扫一扫'}
                     </strong>
                     <p>
-                      二维码还有 <b>{qrSecondsLeft}</b> 秒过期。
+                      二维码还有{' '}
+                      <QrCountdown
+                        expiresAt={qrSession?.expiresAt ?? ''}
+                        active={pddSessionState === 'QR_READY' || pddSessionState === 'SCANNING'}
+                      />{' '}
+                      秒过期。
                     </p>
                     {qrSession?.message ? <p className="wb-head-note">{qrSession.message}</p> : null}
                     <div className="wb-btn-row">

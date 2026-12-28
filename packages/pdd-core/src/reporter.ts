@@ -35,6 +35,49 @@ export type ObservationField = (typeof OBSERVATION_FIELD_WHITELIST)[number];
 
 const FORBIDDEN_KEY = /(cookie|token|session|account|phone|profile|deviceid|machineid|userid)/i;
 
+/** 手机号（11 位大陆手机号）；上报前必须脱敏。 */
+const PHONE_PATTERN = /(?<!\d)1[3-9]\d{9}(?!\d)/g;
+
+/** `title` / `couponText` 的最大长度，超出按字符截断。 */
+const TEXT_FIELD_MAX_LENGTH = 120;
+
+/** URL 中允许透传的查询参数白名单（仅商品 id，便于云端归因）。 */
+const URL_QUERY_WHITELIST = ['goods_id'] as const;
+
+/**
+ * 清洗 URL：只保留 `origin + pathname` 以及白名单查询参数。
+ *
+ * 拼多多商品页的 query 里常带 `refer_share_id`、`_oak_share_snapshot_num`
+ * 之类的分享追踪参数，甚至可能被塞进临时票据，因此一律丢弃；非法 URL 返回 `null`。
+ */
+export function sanitizeObservationUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const kept = new URLSearchParams();
+  for (const key of URL_QUERY_WHITELIST) {
+    const param = parsed.searchParams.get(key);
+    if (param && /^[A-Za-z0-9_-]{1,64}$/.test(param)) kept.set(key, param);
+  }
+  const query = kept.toString();
+  return `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ''}`;
+}
+
+/** 清洗文案：手机号脱敏 + 截断，非字符串返回 `null`。 */
+export function sanitizeObservationText(value: unknown, maxLength = TEXT_FIELD_MAX_LENGTH): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(PHONE_PATTERN, 'pdd***xx').trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxLength ? cleaned.slice(0, maxLength) : cleaned;
+}
+
 /** 列出被丢弃的敏感键（用于测试与日志，不含键值）。 */
 export function findForbiddenKeys(input: Record<string, unknown>): string[] {
   return Object.keys(input).filter((key) => FORBIDDEN_KEY.test(key));
@@ -51,6 +94,18 @@ export function sanitizeObservation(input: ObservationReport | (ObservationRepor
   for (const numeric of ['listPrice', 'finalPrice'] as const) {
     const value = output[numeric];
     if (typeof value === 'number' && !Number.isFinite(value)) output[numeric] = null;
+  }
+  // 文本字段兜底：URL 只留 origin + pathname + 白名单参数，标题 / 券文案脱敏并截断。
+  if (output.url !== undefined) {
+    const safeUrl = sanitizeObservationUrl(output.url);
+    if (safeUrl === null) delete output.url;
+    else output.url = safeUrl;
+  }
+  if (output.title !== undefined) output.title = sanitizeObservationText(output.title) ?? '';
+  if (output.couponText !== undefined) {
+    const safeCouponText = sanitizeObservationText(output.couponText);
+    if (safeCouponText === null) delete output.couponText;
+    else output.couponText = safeCouponText;
   }
   return output as unknown as ObservationReport;
 }

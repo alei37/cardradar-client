@@ -34,6 +34,13 @@ export interface ClaimOrchestratorDeps {
   random?: () => number;
   /** 今日已执行次数（用于跨进程累计配额）。 */
   todayCount?: number;
+  /**
+   * 今日已执行次数的显式回填（语义同 `todayCount`，优先级更高）。
+   *
+   * 桌面端 sidecar 重启时会根据 `claim-history.json` 聚合今日（本地日期）的执行次数，
+   * 再通过该字段回填，保证「单日领券配额」不会因为进程重启或登出被清零。
+   */
+  initialTodayCount?: number;
   /** 冷却结束后是否自动恢复，默认 `true`。 */
   autoResumeAfterCooldown?: boolean;
 }
@@ -91,7 +98,8 @@ export class ClaimOrchestrator {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.random = deps.random ?? Math.random;
     this.autoResume = deps.autoResumeAfterCooldown ?? true;
-    this.todayCount = deps.todayCount ?? 0;
+    const initialCount = deps.initialTodayCount ?? deps.todayCount ?? 0;
+    this.todayCount = Number.isFinite(initialCount) && initialCount > 0 ? Math.floor(initialCount) : 0;
     this.todayDate = localDayKey(this.now());
   }
 

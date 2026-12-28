@@ -25,7 +25,8 @@ html[data-theme="light"] {
   --card: #ffffff;
   --card-ink: #14161a;
   --shadow: rgba(20, 22, 26, 0.12);
-  --header-bg: rgba(255, 255, 255, 0.9);
+  /* 吸顶页头不再用 backdrop-filter（每帧整条重采样），改成高不透明度实色。 */
+  --header-bg: rgba(255, 255, 255, 0.98);
   --panel-line: rgba(20, 22, 26, 0.1);
   --display: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Inter", system-ui, sans-serif;
   --body: "Inter", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
@@ -57,7 +58,7 @@ html[data-theme="dark"] {
   --card: #1a1d24;
   --card-ink: #f3f5f8;
   --shadow: rgba(0, 0, 0, 0.45);
-  --header-bg: rgba(17, 19, 24, 0.88);
+  --header-bg: rgba(17, 19, 24, 0.98);
   --panel-line: rgba(255, 255, 255, 0.1);
   --focus-ring: #ff6b72;
   --kicker: #ff6b72;
@@ -144,8 +145,6 @@ img {
   top: 0;
   z-index: 60;
   background: var(--header-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border-bottom: 1.5px solid var(--line);
   box-shadow: 0 6px 24px -20px var(--shadow);
 }
@@ -627,7 +626,6 @@ html[data-theme="light"] .hero-highlight::after {
   border: 2px solid var(--outline);
   border-radius: 16px;
   background: color-mix(in srgb, var(--bg) 72%, var(--surface) 28%);
-  backdrop-filter: blur(10px);
 }
 
 .caption-kicker {
@@ -2363,16 +2361,28 @@ html[data-theme="light"] .hero-highlight::after {
 
 .skeleton-art {
   display: block;
+  position: relative;
+  overflow: hidden;
   aspect-ratio: 1 / 1.13;
   border-radius: 14px;
+  background: color-mix(in srgb, var(--text) 10%, var(--surface));
+}
+
+/* 微光改成伪元素的 transform 动画：只走 GPU 合成，不再每帧重绘整块背景。 */
+.skeleton-art::after,
+.skeleton-detail-stage::after {
+  content: '';
+  position: absolute;
+  inset: 0;
   background: linear-gradient(
     110deg,
-    color-mix(in srgb, var(--text) 8%, var(--surface)) 20%,
-    color-mix(in srgb, var(--text) 16%, var(--surface)) 40%,
-    color-mix(in srgb, var(--text) 8%, var(--surface)) 60%
+    transparent 25%,
+    color-mix(in srgb, var(--text) 14%, transparent) 45%,
+    transparent 65%
   );
-  background-size: 200% 100%;
+  transform: translateX(-100%);
   animation: shimmer 1.5s linear infinite;
+  will-change: transform;
 }
 
 .skeleton-line {
@@ -2401,16 +2411,11 @@ html[data-theme="light"] .hero-highlight::after {
 }
 
 .skeleton-detail-stage {
+  position: relative;
+  overflow: hidden;
   aspect-ratio: 1;
   border-radius: 28px;
-  background: linear-gradient(
-    110deg,
-    color-mix(in srgb, var(--text) 8%, var(--surface)) 20%,
-    color-mix(in srgb, var(--text) 15%, var(--surface)) 40%,
-    color-mix(in srgb, var(--text) 8%, var(--surface)) 60%
-  );
-  background-size: 200% 100%;
-  animation: shimmer 1.5s linear infinite;
+  background: color-mix(in srgb, var(--text) 9%, var(--surface));
 }
 
 .detail-loading {
@@ -3957,7 +3962,7 @@ html[data-theme="light"] .site-footer {
 
 @keyframes shimmer {
   to {
-    background-position: -200% 0;
+    transform: translateX(100%);
   }
 }
 
@@ -6245,6 +6250,53 @@ html[data-theme="dark"] .wb-kpi-card.is-warn > strong {
 
 .cabinet-stage-card .stage-detail .stage-canvas-host {
   height: 420px;
+}
+
+/* 3D 展台按需挂载：默认只显示这个按钮，点开才初始化 WebGL。 */
+.cabinet-stage-open {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 260px;
+  padding: 28px 20px;
+  border: 1.5px dashed var(--outline);
+  border-radius: 20px;
+  background: var(--bg-soft);
+  color: var(--text);
+  cursor: pointer;
+  text-align: center;
+  transition:
+    border-color 0.18s ease,
+    background 0.18s ease;
+}
+
+.cabinet-stage-open svg {
+  color: var(--text-muted);
+}
+
+.cabinet-stage-open strong {
+  font-size: 15px;
+  font-weight: 900;
+}
+
+.cabinet-stage-open small {
+  max-width: 320px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.cabinet-stage-open:hover {
+  border-color: color-mix(in srgb, var(--red) 36%, var(--outline));
+  background: color-mix(in srgb, var(--text) 4%, var(--bg-soft));
+}
+
+.cabinet-stage-open:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .cabinet-stage-tag {

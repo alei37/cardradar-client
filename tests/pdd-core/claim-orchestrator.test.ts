@@ -37,7 +37,12 @@ interface Harness {
 function harness(
   claim: ClaimAdapter['claimCoupon'],
   overrides: Partial<typeof POLICY> = {},
-  options: { autoResumeAfterCooldown?: boolean; todayCount?: number; now?: () => Date } = {},
+  options: {
+    autoResumeAfterCooldown?: boolean;
+    todayCount?: number;
+    initialTodayCount?: number;
+    now?: () => Date;
+  } = {},
 ): Harness {
   const calls: string[] = [];
   const sleeps: number[] = [];
@@ -61,6 +66,7 @@ function harness(
     random: () => 0.5,
     autoResumeAfterCooldown: options.autoResumeAfterCooldown,
     todayCount: options.todayCount,
+    initialTodayCount: options.initialTodayCount,
   });
   return { orchestrator, calls, sleeps, notifications };
 }
@@ -274,4 +280,26 @@ test('daily quota resets automatically when the local date rolls over', async ()
   assert.equal(second.stoppedBy, 'drained');
   assert.equal(second.executed, 1);
   assert.equal(second.claimed, 1);
+});
+
+test('initialTodayCount backfills persisted usage so restarts cannot reset the daily quota', async () => {
+  const { orchestrator } = harness(
+    async () => result('t', 'claimed'),
+    { dailyLimit: 3 },
+    { initialTodayCount: 2 },
+  );
+  assert.equal(orchestrator.remainingQuota, 1);
+
+  orchestrator.enqueue(task('coupon_center', 1));
+  orchestrator.enqueue(task('checkin_page', 2));
+
+  const summary = await orchestrator.run();
+  assert.equal(summary.executed, 1);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.stoppedBy, 'daily_limit');
+  assert.equal(orchestrator.remainingQuota, 0);
+
+  // 非法 / 负数回填值一律按 0 处理，绝不会放大配额。
+  const sanitized = harness(async () => result('t', 'claimed'), { dailyLimit: 3 }, { initialTodayCount: -5 });
+  assert.equal(sanitized.orchestrator.remainingQuota, 3);
 });

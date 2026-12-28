@@ -7,6 +7,7 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+// os 供导出脚本替换后的客户端数据目录常量（os.homedir）使用，服务端自身不再直接调用。
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -111,6 +112,7 @@ CREATE TABLE IF NOT EXISTS listings (
   active INTEGER NOT NULL DEFAULT 1,
   FOREIGN KEY (game_id) REFERENCES games(id)
 );
+CREATE INDEX IF NOT EXISTS idx_listings_game ON listings (game_id);
 
 CREATE TABLE IF NOT EXISTS price_observations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -134,6 +136,9 @@ CREATE TABLE IF NOT EXISTS price_observations (
 );
 CREATE INDEX IF NOT EXISTS idx_obs_goods_time ON price_observations (goods_id, observed_at);
 CREATE INDEX IF NOT EXISTS idx_obs_game_time ON price_observations (game_id, observed_at);
+CREATE INDEX IF NOT EXISTS idx_obs_goods_rank
+  ON price_observations (goods_id, verified_subsidy DESC, observed_at DESC, id DESC)
+  WHERE final_price IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS community_prices (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -156,6 +161,7 @@ CREATE TABLE IF NOT EXISTS community_prices (
   UNIQUE (game_id, day, region, edition, card_type, price, raw_line)
 );
 CREATE INDEX IF NOT EXISTS idx_community_game_day ON community_prices (game_id, day);
+CREATE INDEX IF NOT EXISTS idx_community_cover ON community_prices (day, id, game_id, price);
 
 CREATE TABLE IF NOT EXISTS community_tips (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,6 +260,8 @@ CREATE INDEX IF NOT EXISTS idx_acc_obs_acc_time
   ON accessory_observations (accessory_id, observed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_acc_obs_acc_goods
   ON accessory_observations (accessory_id, goods_id, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_accessory_obs_rank
+  ON accessory_observations (accessory_id, goods_id, observed_at DESC, id DESC);
 `;
 
 function tableColumns(db: DB, table: string): Set<string> {
@@ -358,9 +366,37 @@ function migrateSchema(db: DB): void {
   }
 }
 
+/**
+ * 连接级性能 PRAGMA。
+ * - synchronous=NORMAL：WAL 下写入不再每次 fsync，掉电最多丢最后一个事务；
+ * - cache_size=-65536：约 64MB 页缓存，减少列表页反复读索引；
+ * - temp_store=MEMORY：排序 / 临时表走内存；
+ * - mmap_size：256MB 只读映射，历史表扫描更快；
+ * - busy_timeout：采集器并发写入时等待而不是立刻 SQLITE_BUSY。
+ */
+const CONNECTION_PRAGMAS = [
+  'PRAGMA synchronous = NORMAL',
+  'PRAGMA cache_size = -65536',
+  'PRAGMA temp_store = MEMORY',
+  'PRAGMA mmap_size = 268435456',
+  'PRAGMA busy_timeout = 5000',
+];
+
+/** 逐条设置 PRAGMA；:memory: 或只读连接不支持时静默跳过，绝不让 openDb 抛错。 */
+function applyConnectionPragmas(db: DB): void {
+  for (const pragma of CONNECTION_PRAGMAS) {
+    try {
+      db.exec(pragma);
+    } catch {
+      // 只读连接 / 特殊文件系统上部分 PRAGMA 不可写，忽略即可。
+    }
+  }
+}
+
 export function openDb(dbPath = DB_PATH): DB {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
+  applyConnectionPragmas(db);
   db.exec(SCHEMA);
   migrateSchema(db);
   return db;
@@ -426,11 +462,9 @@ function gameFromRow(row: Record<string, unknown>): Game {
   };
 }
 
-export function seedFromCatalog(db: DB, catalogPath = CATALOG_PATH): number {
-  if (!fs.existsSync(catalogPath)) return 0;
-  const payload = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as { games?: Game[] };
-  const games = payload.games ?? [];
-  const now = new Date().toISOString();
+/** 在单个事务里批量 upsert 游戏目录；供 catalog 种子与公开快照导入共用。 */
+function upsertGames(db: DB, games: readonly Game[], now: string): number {
+  if (games.length === 0) return 0;
   const statement = db.prepare(`
     INSERT INTO games (
       id, slug, title_zh, title_original, aliases, platform, card_type, card_types, party, popularity,
@@ -519,12 +553,24 @@ export function seedFromCatalog(db: DB, catalogPath = CATALOG_PATH): number {
   return games.length;
 }
 
+export function seedFromCatalog(db: DB, catalogPath = CATALOG_PATH): number {
+  if (!fs.existsSync(catalogPath)) return 0;
+  const payload = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as { games?: Game[] };
+  return upsertGames(db, payload.games ?? [], new Date().toISOString());
+}
+
 export function listGames(db: DB): Game[] {
   const rows = db.prepare('SELECT * FROM games ORDER BY featured DESC, title_zh ASC').all() as Record<string, unknown>[];
   return rows.map(gameFromRow);
 }
 
 export function findGame(db: DB, ref: string): Game | null {
+  // slug 有唯一索引：绝大多数请求（详情页 / 首页链接）一次索引命中即可，
+  // 不必为了一次查找把 lower(title_*）也全表重算。
+  const bySlug = db
+    .prepare('SELECT * FROM games WHERE slug = ? LIMIT 1')
+    .get(ref) as Record<string, unknown> | undefined;
+  if (bySlug) return gameFromRow(bySlug);
   const row = db
     .prepare('SELECT * FROM games WHERE id = ? OR slug = ? OR lower(title_zh) = lower(?) OR lower(title_original) = lower(?) LIMIT 1')
     .get(ref, ref, ref, ref) as Record<string, unknown> | undefined;
@@ -554,39 +600,83 @@ export function resolveGameId(
 ): string | null {
   if (ref) {
     if (cachedGames) {
-      const refLower = ref.toLowerCase();
-      const found = cachedGames.find(
-        (g) =>
-          g.id === ref ||
-          g.slug === ref ||
-          g.titleZh.toLowerCase() === refLower ||
-          g.titleOriginal.toLowerCase() === refLower,
-      );
-      if (found) return found.id;
+      const found = matchGameRef(cachedGames, ref);
+      if (found) return found;
     } else {
       const found = findGame(db, ref);
       if (found) return found.id;
     }
   }
   if (!title) return null;
-  const normalized = normalizeTitle(title);
-  if (!normalized) return null;
-  if (EXCLUDE_WORDS.some((word) => title.toLowerCase().includes(word))) return null;
-  let best: { id: string; length: number } | null = null;
-  for (const game of cachedGames ?? listGames(db)) {
+  return resolveTitleNeedles(title, buildTitleNeedles(cachedGames ?? listGames(db)));
+}
+
+/** 归一化标题片段：只在建索引时算一次，而不是每行商品都重算 274 款游戏的标题。 */
+interface TitleNeedle {
+  id: string;
+  needle: string;
+}
+
+function buildTitleNeedles(games: readonly Game[]): TitleNeedle[] {
+  const needles: TitleNeedle[] = [];
+  for (const game of games) {
     const candidates = [game.titleZh, game.titleOriginal, ...(game.aliases ?? [])];
     for (const candidate of candidates) {
       const needle = normalizeTitle(candidate);
-      if (needle.length >= 4 && normalized.includes(needle)) {
-        if (!best || needle.length > best.length) best = { id: game.id, length: needle.length };
-      }
+      // 太短的标题片段（如「2」「卡」）放进索引只会误匹配，直接丢弃。
+      if (needle.length >= 4) needles.push({ id: game.id, needle });
     }
+  }
+  return needles;
+}
+
+function resolveTitleNeedles(title: string, needles: readonly TitleNeedle[]): string | null {
+  const normalized = normalizeTitle(title);
+  if (!normalized) return null;
+  if (EXCLUDE_WORDS.some((word) => title.toLowerCase().includes(word))) return null;
+  let best: TitleNeedle | null = null;
+  for (const entry of needles) {
+    if (!normalized.includes(entry.needle)) continue;
+    if (!best || entry.needle.length > best.needle.length) best = entry;
   }
   return best?.id ?? null;
 }
 
+function matchGameRef(games: readonly Game[], ref: string): string | null {
+  const refLower = ref.toLowerCase();
+  for (const game of games) {
+    if (
+      game.id === ref ||
+      game.slug === ref ||
+      game.titleZh.toLowerCase() === refLower ||
+      game.titleOriginal.toLowerCase() === refLower
+    ) {
+      return game.id;
+    }
+  }
+  return null;
+}
+
+/** 采集批次内的匹配：复用同一份游戏列表与标题索引，避免逐行重复构建。 */
+function resolveGameIdFromCache(
+  ref: string | null | undefined,
+  title: string | undefined,
+  cachedGames: readonly Game[],
+  needles: readonly TitleNeedle[],
+): string | null {
+  if (ref) {
+    const found = matchGameRef(cachedGames, ref);
+    if (found) return found;
+  }
+  if (!title) return null;
+  return resolveTitleNeedles(title, needles);
+}
+
+// Intl.DateTimeFormat 构造一次约 54 倍于复用调用的开销，模块级单例即可。
+const SHANGHAI_DAY_FORMAT = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' });
+
 export function dayKey(date: Date): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(date);
+  return SHANGHAI_DAY_FORMAT.format(date);
 }
 
 function toDate(value: string): Date {
@@ -603,7 +693,15 @@ export interface IngestResult {
   gameIds: string[];
 }
 
-function refreshDailyBest(db: DB, gameId: string): void {
+/**
+ * 重算每日最低价。
+ * 不传 `days` 时整款游戏全量重建（历史库迁移回填用）；
+ * 传入 `days` 时只重算并 upsert 这些上海时区自然日，采集入库不再把整款游戏的
+ * 全部历史日 DELETE 掉重插一遍。
+ */
+function refreshDailyBest(db: DB, gameId: string, days?: readonly string[]): void {
+  const scopedDays = days ? new Set(days) : null;
+  if (scopedDays && scopedDays.size === 0) return;
   const rows = db
     .prepare(
       `SELECT observed_at, list_price, final_price, region, edition, card_type
@@ -625,6 +723,7 @@ function refreshDailyBest(db: DB, gameId: string): void {
   >();
   for (const row of rows) {
     const day = dayKey(toDate(row.observed_at));
+    if (scopedDays && !scopedDays.has(day)) continue;
     const regionKey = normalizeRegion(row.region) ?? '';
     const editionKey = row.edition?.trim() || '标准版';
     const cardTypeKey = normalizeCardType(row.card_type, 'ns1');
@@ -645,10 +744,19 @@ function refreshDailyBest(db: DB, gameId: string): void {
     }
     buckets.set(bucketKey, current);
   }
-  db.prepare('DELETE FROM daily_best WHERE game_id = ?').run(gameId);
+  if (scopedDays) {
+    const remove = db.prepare('DELETE FROM daily_best WHERE game_id = ? AND day = ?');
+    for (const day of scopedDays) remove.run(gameId, day);
+  } else {
+    db.prepare('DELETE FROM daily_best WHERE game_id = ?').run(gameId);
+  }
   const insert = db.prepare(
     `INSERT INTO daily_best (game_id, region_key, edition_key, card_type_key, day, list_price, final_price, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(game_id, region_key, edition_key, card_type_key, day) DO UPDATE SET
+       list_price = excluded.list_price,
+       final_price = excluded.final_price,
+       updated_at = excluded.updated_at`,
   );
   const now = new Date().toISOString();
   for (const value of buckets.values()) {
@@ -701,6 +809,9 @@ export function ingestObservations(db: DB, inputs: PriceObservationInput[]): Ing
 
   const allGames = listGames(db);
   const gameById = new Map(allGames.map((g) => [g.id, g]));
+  // 归一化标题索引在事务开始前建好：否则每行商品都要对全部游戏重算 normalizeTitle。
+  const titleNeedles = buildTitleNeedles(allGames);
+  const affectedDays = new Map<string, Set<string>>();
 
   db.exec('BEGIN');
   try {
@@ -711,7 +822,7 @@ export function ingestObservations(db: DB, inputs: PriceObservationInput[]): Ing
         continue;
       }
       const observedAt = observedDate.toISOString();
-      const resolvedBefore = resolveGameId(db, input.gameId, input.title, allGames);
+      const resolvedBefore = resolveGameIdFromCache(input.gameId, input.title, allGames, titleNeedles);
       const existingListing = listingGameStmt.get(input.goodsId) as
         | { game_id: string | null }
         | undefined;
@@ -782,9 +893,15 @@ export function ingestObservations(db: DB, inputs: PriceObservationInput[]): Ing
         now,
       );
       result.inserted += 1;
-      if (finalGameId) affected.add(finalGameId);
+      if (finalGameId) {
+        affected.add(finalGameId);
+        const day = dayKey(observedDate);
+        const days = affectedDays.get(finalGameId) ?? new Set<string>();
+        days.add(day);
+        affectedDays.set(finalGameId, days);
+      }
     }
-    for (const gameId of affected) refreshDailyBest(db, gameId);
+    for (const [gameId, days] of affectedDays) refreshDailyBest(db, gameId, [...days]);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -794,7 +911,7 @@ export function ingestObservations(db: DB, inputs: PriceObservationInput[]): Ing
   return result;
 }
 
-interface LatestObservationRow {
+export interface LatestObservationRow {
   id: number;
   goods_id: string;
   game_id: string | null;
@@ -816,35 +933,27 @@ interface LatestObservationRow {
 
 export const UNSPECIFIED_REGION_FILTER = '__UNSPECIFIED__';
 
-function latestOffers(db: DB, gameId?: string): LatestObservationRow[] {
-  const sql = gameId
-    ? `SELECT id, goods_id, game_id, title, shop_name, url, image_url, list_price, final_price,
-              subsidy, verified_subsidy, coupon_text, source, region, edition, card_type, observed_at
-       FROM (
-         SELECT po.*,
-                ROW_NUMBER() OVER (
-                  PARTITION BY po.goods_id
-                  ORDER BY po.verified_subsidy DESC, po.observed_at DESC, po.id DESC
-                ) AS _rn
-         FROM price_observations po
-         WHERE po.final_price IS NOT NULL AND po.game_id = ?
-       )
-       WHERE _rn = 1
-       ORDER BY final_price ASC, observed_at DESC`
-    : `SELECT id, goods_id, game_id, title, shop_name, url, image_url, list_price, final_price,
-              subsidy, verified_subsidy, coupon_text, source, region, edition, card_type, observed_at
-       FROM (
-         SELECT po.*,
-                ROW_NUMBER() OVER (
-                  PARTITION BY po.goods_id
-                  ORDER BY po.verified_subsidy DESC, po.observed_at DESC, po.id DESC
-                ) AS _rn
-         FROM price_observations po
-         WHERE po.final_price IS NOT NULL
-       )
-       WHERE _rn = 1
-       ORDER BY final_price ASC, observed_at DESC`;
-  return (gameId ? db.prepare(sql).all(gameId) : db.prepare(sql).all()) as unknown as LatestObservationRow[];
+/**
+ * 每个 goodsId 的当前有效报价：核实百亿补贴优先，其次按观测时间 / 自增 id 取最新。
+ * 相关子查询直接吃 idx_obs_goods_rank（该部分索引已按同样优先级排序），
+ * 不再为全表跑一次 ROW_NUMBER() 窗口排序后再筛 `_rn = 1`。
+ */
+export function latestOffers(db: DB, gameId?: string): LatestObservationRow[] {
+  const sql = `SELECT po.id, po.goods_id, po.game_id, po.title, po.shop_name, po.url, po.image_url,
+              po.list_price, po.final_price, po.subsidy, po.verified_subsidy, po.coupon_text,
+              po.source, po.region, po.edition, po.card_type, po.observed_at
+       FROM price_observations po
+       WHERE po.final_price IS NOT NULL${gameId ? ' AND po.game_id = ?' : ''}
+         AND po.id = (
+           SELECT po2.id
+           FROM price_observations po2
+           WHERE po2.goods_id = po.goods_id
+             AND po2.final_price IS NOT NULL${gameId ? ' AND po2.game_id = ?' : ''}
+           ORDER BY po2.verified_subsidy DESC, po2.observed_at DESC, po2.id DESC
+           LIMIT 1
+         )
+       ORDER BY po.final_price ASC, po.observed_at DESC`;
+  return (gameId ? db.prepare(sql).all(gameId, gameId) : db.prepare(sql).all()) as unknown as LatestObservationRow[];
 }
 
 function offerFromRow(row: LatestObservationRow): ListingOffer {
@@ -900,7 +1009,10 @@ function matchesVariantRow(
   return true;
 }
 
-function getDailyBestHistoryMap(db: DB, filter?: VariantFilter, gameId?: string): Map<string, PricePoint[]> {
+function dailyBestFilterClause(
+  filter?: VariantFilter,
+  gameId?: string,
+): { where: string; params: (string | number)[] } {
   const clauses: string[] = [];
   const params: (string | number)[] = [];
   if (gameId) {
@@ -924,7 +1036,11 @@ function getDailyBestHistoryMap(db: DB, filter?: VariantFilter, gameId?: string)
   if (filter?.excludeKeyCard) {
     clauses.push("card_type_key != 'key_card'");
   }
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+function getDailyBestHistoryMap(db: DB, filter?: VariantFilter, gameId?: string): Map<string, PricePoint[]> {
+  const { where, params } = dailyBestFilterClause(filter, gameId);
   const rows = db
     .prepare(
       `SELECT game_id, day, MIN(list_price) AS list_price, MIN(final_price) AS final_price
@@ -948,12 +1064,95 @@ function getDailyBestHistoryMap(db: DB, filter?: VariantFilter, gameId?: string)
   return map;
 }
 
+interface LowestHistorySummary {
+  lowestFinal: number | null;
+  lowestList: number | null;
+  lowestStacked: number | null;
+  lowestAt: string | null;
+}
+
+/**
+ * 与 shared `round2` 完全等价的 SQL 写法：正数下 Math.round(x*100)/100
+ * 等于 trunc(x*100 + 0.5)/100，浮点运算顺序与 JS 保持一致。
+ */
+function sqlRound2(expr: string): string {
+  return `(CAST(((${expr})) * 100 + 0.5 AS INTEGER) / 100.0)`;
+}
+
+/**
+ * `bestStackPrice(price, 'subsidy')` 的 SQL 复刻（d.final_price 为每日最低价）。
+ * 规则来源 packages/shared/src/coupons.ts 的 SUBSIDY_PLATFORM_COUPONS：
+ * V3 满300减50、满200减30、满1000减100（门槛以下按页面价/门槛折算）与 85 折券（封顶 50）。
+ */
+const SQL_SUBSIDY_STACKED = `CASE
+    WHEN d.final_price IS NULL OR d.final_price <= 0 THEN NULL
+    ELSE ${sqlRound2(`d.final_price - max(
+      CASE WHEN d.final_price < 300 THEN ${sqlRound2('(d.final_price / 300.0) * 50')} ELSE 50 END,
+      CASE WHEN d.final_price < 200 THEN ${sqlRound2('(d.final_price / 200.0) * 30')} ELSE 30 END,
+      CASE WHEN d.final_price < 1000 THEN ${sqlRound2('(d.final_price / 1000.0) * 100')} ELSE 100 END,
+      ${sqlRound2('min(d.final_price * 0.15, 50)')}
+    )`)}
+  END`;
+
+/**
+ * 列表页只需要「历史最低摘要」，直接在 SQLite 侧聚合：
+ * 不再把全部 daily_best 行搬回 JS 逐行算 bestStackPrice。
+ * lowestAt 仍取「最低价当天最早的日期」，与逐行扫描时的严格小于比较完全一致。
+ */
+function getLowestHistoryMap(
+  db: DB,
+  filter?: VariantFilter,
+  gameId?: string,
+): Map<string, LowestHistorySummary> {
+  const { where, params } = dailyBestFilterClause(filter, gameId);
+  const rows = db
+    .prepare(
+      `WITH daily AS (
+         SELECT game_id, day, MIN(list_price) AS list_price, MIN(final_price) AS final_price
+         FROM daily_best
+         ${where}
+         GROUP BY game_id, day
+       )
+       SELECT
+         d.game_id AS game_id,
+         MIN(d.final_price) AS lowest_final,
+         MIN(d.list_price) AS lowest_list,
+         MIN(${SQL_SUBSIDY_STACKED}) AS lowest_stacked,
+         (SELECT d2.day
+          FROM daily d2
+          WHERE d2.game_id = d.game_id AND d2.final_price IS NOT NULL
+          ORDER BY d2.final_price ASC, d2.day ASC
+          LIMIT 1) AS lowest_day
+       FROM daily d
+       GROUP BY d.game_id`,
+    )
+    .all(...params) as Array<{
+    game_id: string;
+    lowest_final: number | null;
+    lowest_list: number | null;
+    lowest_stacked: number | null;
+    lowest_day: string | null;
+  }>;
+  const map = new Map<string, LowestHistorySummary>();
+  for (const row of rows) {
+    map.set(row.game_id, {
+      lowestFinal: row.lowest_final,
+      lowestList: row.lowest_list,
+      lowestStacked: row.lowest_stacked,
+      lowestAt: row.lowest_day ? `${row.lowest_day}T00:00:00.000Z` : null,
+    });
+  }
+  return map;
+}
+
 export function getPriceSummaries(
   db: DB,
   filter?: VariantFilter,
   gameId?: string,
+  prefetchedLatest?: readonly LatestObservationRow[],
 ): Map<string, GamePriceSummary> {
-  const latest = latestOffers(db, gameId);
+  // prefetchedLatest 让列表页 / 详情页一次 latestOffers 扫描同时喂给摘要、版本摘要与报价列表。
+  const latest = prefetchedLatest ?? latestOffers(db, gameId);
   const groupedAll = new Map<string, LatestObservationRow[]>();
   const groupedFiltered = new Map<string, LatestObservationRow[]>();
   for (const row of latest) {
@@ -968,7 +1167,10 @@ export function getPriceSummaries(
     }
   }
 
-  const historyByGame = groupedFiltered.size > 0 ? getDailyBestHistoryMap(db, filter, gameId) : new Map<string, PricePoint[]>();
+  const historyByGame =
+    groupedFiltered.size > 0
+      ? getLowestHistoryMap(db, filter, gameId)
+      : new Map<string, LowestHistorySummary>();
   const result = new Map<string, GamePriceSummary>();
   for (const [id, rows] of groupedFiltered) {
     const verifiedRows = rows.filter((row) => row.verified_subsidy === 1);
@@ -980,23 +1182,7 @@ export function getPriceSummaries(
     const sorted = [...sourceRows].sort((a, b) => (a.final_price ?? Infinity) - (b.final_price ?? Infinity));
     const best = sorted[0];
     const allRowsForGame = groupedAll.get(id) ?? rows;
-    const history = historyByGame.get(id) ?? [];
-    let lowestFinal: number | null = null;
-    let lowestList: number | null = null;
-    let lowestStacked: number | null = null;
-    let lowestAt: string | null = null;
-    for (const pt of history) {
-      if (pt.stackedPrice != null && (lowestStacked == null || pt.stackedPrice < lowestStacked)) {
-        lowestStacked = pt.stackedPrice;
-      }
-      if (pt.finalPrice != null && (lowestFinal == null || pt.finalPrice < lowestFinal)) {
-        lowestFinal = pt.finalPrice;
-        lowestAt = `${pt.t}T00:00:00.000Z`;
-      }
-      if (pt.listPrice != null && (lowestList == null || pt.listPrice < lowestList)) {
-        lowestList = pt.listPrice;
-      }
-    }
+    const history = historyByGame.get(id);
     const observedAt = sourceRows.reduce(
       (latestAt, row) => (row.observed_at > latestAt ? row.observed_at : latestAt),
       '',
@@ -1011,10 +1197,10 @@ export function getPriceSummaries(
     result.set(id, withStackedFields({
       finalPrice: best?.final_price ?? null,
       listPrice: best?.list_price ?? null,
-      lowestFinal,
-      lowestList,
-      lowestStacked,
-      lowestAt,
+      lowestFinal: history?.lowestFinal ?? null,
+      lowestList: history?.lowestList ?? null,
+      lowestStacked: history?.lowestStacked ?? null,
+      lowestAt: history?.lowestAt ?? null,
       observedAt: observedAt || null,
       listingCount: sourceRows.length,
       stale: Number.isFinite(observedTime) && Date.now() - observedTime > 7 * 24 * 60 * 60 * 1000,
@@ -1031,11 +1217,15 @@ export function getGameWithPrice(
   db: DB,
   game: Game,
   summary?: GamePriceSummary | null,
+  prefetchedLatest?: readonly LatestObservationRow[],
 ): GameWithPrice {
+  const latest = prefetchedLatest ?? latestOffers(db, game.id);
   const price =
-    summary === undefined ? getPriceSummaries(db, undefined, game.id).get(game.id) : summary ?? undefined;
+    summary === undefined
+      ? getPriceSummaries(db, undefined, game.id, latest).get(game.id)
+      : summary ?? undefined;
   const allowed = declaredCardTypeSet(game);
-  const variantPrices = getVariantPriceSummaries(db, game.id).get(game.id);
+  const variantPrices = getVariantPriceSummaries(db, game.id, latest).get(game.id);
   const filteredVariants: Partial<Record<CardType, VariantPriceSummary>> = {};
   for (const [cardType, variant] of Object.entries(variantPrices ?? {}) as [
     CardType,
@@ -1381,8 +1571,10 @@ export function getEshopHistory(db: DB, gameId: string): EshopHistory {
 }
 
 export function listGamesWithPrice(db: DB, filter?: VariantFilter): GameWithPrice[] {
-  const summaries = getPriceSummaries(db, filter);
-  const variantSummaries = getVariantPriceSummaries(db);
+  // 列表页原本要对全表跑 2 次 latestOffers（摘要 + 版本摘要），这里只跑一次后复用。
+  const latest = latestOffers(db);
+  const summaries = getPriceSummaries(db, filter, undefined, latest);
+  const variantSummaries = getVariantPriceSummaries(db, undefined, latest);
   const communitySummaries = getCommunitySummaries(db);
   return listGames(db).map((game) => {
     const allowed = declaredCardTypeSet(game);
@@ -1416,9 +1608,10 @@ export function listGamesWithPrice(db: DB, filter?: VariantFilter): GameWithPric
 export function getVariantPriceSummaries(
   db: DB,
   gameId?: string,
+  prefetchedLatest?: readonly LatestObservationRow[],
 ): Map<string, Partial<Record<CardType, VariantPriceSummary>>> {
   const grouped = new Map<string, Map<CardType, LatestObservationRow[]>>();
-  for (const row of latestOffers(db, gameId)) {
+  for (const row of prefetchedLatest ?? latestOffers(db, gameId)) {
     if (!row.game_id || row.final_price == null) continue;
     const cardType = normalizeCardType(row.card_type, 'ns1');
     const byType = grouped.get(row.game_id) ?? new Map<CardType, LatestObservationRow[]>();
@@ -1467,17 +1660,27 @@ export function getVariantPriceSummaries(
   return result;
 }
 
-export function getOffers(db: DB, gameId: string, limit = 20, filter?: VariantFilter): ListingOffer[] {
-  return latestOffers(db, gameId)
+export function getOffers(
+  db: DB,
+  gameId: string,
+  limit = 20,
+  filter?: VariantFilter,
+  prefetchedLatest?: readonly LatestObservationRow[],
+): ListingOffer[] {
+  return (prefetchedLatest ?? latestOffers(db, gameId))
     .filter((row) => row.game_id === gameId && row.final_price != null && matchesVariantRow(row, filter))
     .slice(0, limit)
     .map(offerFromRow);
 }
 
-export function getVariants(db: DB, gameId: string): VariantOption[] {
+export function getVariants(
+  db: DB,
+  gameId: string,
+  prefetchedLatest?: readonly LatestObservationRow[],
+): VariantOption[] {
   const game = findGame(db, gameId);
   const allowed = game ? declaredCardTypeSet(game) : null;
-  const rows = latestOffers(db, gameId).filter(
+  const rows = (prefetchedLatest ?? latestOffers(db, gameId)).filter(
     (row) =>
       row.game_id === gameId &&
       row.final_price != null &&
@@ -1951,14 +2154,8 @@ export function exportPublicSnapshot(db: DB): PublicSnapshot {
 export function importPublicSnapshot(db: DB, snapshot: PublicSnapshot): SnapshotImportResult {
   let gamesSynced = 0;
   if (Array.isArray(snapshot.games) && snapshot.games.length > 0) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cardradar-snapshot-'));
-    const tmpCatalog = path.join(tmpDir, 'catalog.json');
-    try {
-      fs.writeFileSync(tmpCatalog, JSON.stringify({ games: snapshot.games }), 'utf8');
-      gamesSynced = seedFromCatalog(db, tmpCatalog);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    // 桌面端同步时直接在内存事务里批量 upsert：不再写临时 catalog.json 再读回来。
+    gamesSynced = upsertGames(db, snapshot.games, new Date().toISOString());
   }
   const ingestRes =
     Array.isArray(snapshot.observations) && snapshot.observations.length > 0

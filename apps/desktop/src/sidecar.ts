@@ -139,6 +139,8 @@ export interface DesktopSyncMeta {
   lastSyncedAt: string | null;
   lastCloudUrl: string | null;
   snapshotExportedAt?: string;
+  /** 上一次云端快照的 ETag，用于下次同步发 `If-None-Match` 走 304 短路。 */
+  snapshotEtag?: string;
 }
 
 export interface DesktopSidecarOptions {
@@ -334,10 +336,29 @@ function timingSafeMatch(supplied: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+/**
+ * 读取本机 JSON 文件。
+ *
+ * 文件损坏（半截写入、磁盘故障、被手工改坏）时**先备份**为 `*.corrupt-<ts>` 再回退
+ * 空值：既不会把用户数据静默丢掉，也不会让坏文件每次读取都再复制一份。
+ */
 function readJsonFile<T>(filePath: string, fallback: T): T {
+  let raw: string;
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+    raw = fs.readFileSync(filePath, 'utf8');
   } catch {
+    // 文件不存在 / 无权读取：直接回退，不产生备份文件。
+    return fallback;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      fs.renameSync(filePath, `${filePath}.corrupt-${stamp}`);
+    } catch {
+      // 备份失败也不能阻塞本地接口，最多下次读取再尝试一次。
+    }
     return fallback;
   }
 }
@@ -367,18 +388,96 @@ export function normalizeCloudApiBase(raw: string): string | null {
   }
 }
 
+/** 私有 / 回环 / 链路本地（含云元数据）主机名判定。 */
+function isPrivateHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (host === '::1' || host === '::' || host === '0.0.0.0') return true;
+  if (host === 'metadata.google.internal' || host === 'metadata' || host === 'instance-data') return true;
+  // IPv6 映射的 IPv4（::ffff:127.0.0.1）
+  const mapped = host.startsWith('::ffff:') ? host.slice(7) : host;
+  const octets = mapped.split('.');
+  if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part))) {
+    const [a, b] = octets.map(Number) as [number, number, number, number];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // 链路本地 / 云元数据 169.254.169.254
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  }
+  return false;
+}
+
+/**
+ * `/api/local/sync` 的目标地址白名单（防 SSRF）。
+ *
+ * 放行规则只有两条：
+ * 1. 与本机配置的 `cloudApiBase` **同源**（用户显式配置过的地址，本地开发 http 也允许）；
+ * 2. 公开 `https://` 地址，且主机不是回环 / 私有 / 链路本地 / 云元数据网段。
+ *
+ * 其余一律拒绝：`file:`、`http://127.0.0.1`、`http://169.254.169.254`、内网 IP 等。
+ */
+export function isSafeSyncTarget(candidate: string, configuredCloudApiBase: string): boolean {
+  let target: URL;
+  try {
+    target = new URL(candidate.trim());
+  } catch {
+    return false;
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+  if (target.username || target.password) return false;
+
+  const configured = normalizeCloudApiBase(configuredCloudApiBase);
+  if (configured) {
+    try {
+      if (new URL(configured).origin === target.origin) return true;
+    } catch {
+      // 配置本身不可解析时继续走公开 https 规则。
+    }
+  }
+  if (target.protocol !== 'https:') return false;
+  return !isPrivateHostname(target.hostname);
+}
+
+/** 本地日期键（YYYY-MM-DD），与领券编排器的单日配额口径保持一致。 */
+function localDayKey(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 /** 写入同步元数据（sidecar 与 CLI 共用的唯一落盘入口）。 */
 export function writeSyncMeta(
   filePath: string,
-  input: { lastCloudUrl: string; snapshotExportedAt?: string },
+  input: { lastCloudUrl: string; snapshotExportedAt?: string; snapshotEtag?: string | null },
 ): DesktopSyncMeta {
   const meta: DesktopSyncMeta = {
     lastSyncedAt: new Date().toISOString(),
     lastCloudUrl: input.lastCloudUrl,
     ...(input.snapshotExportedAt ? { snapshotExportedAt: input.snapshotExportedAt } : {}),
+    ...(typeof input.snapshotEtag === 'string' && input.snapshotEtag
+      ? { snapshotEtag: input.snapshotEtag }
+      : {}),
   };
   writeJsonFileAtomic(filePath, meta);
   return meta;
+}
+
+/** 读取同步元数据（CLI 启动同步据此决定是否发送 `If-None-Match`）。 */
+export function readSyncMeta(filePath: string): DesktopSyncMeta {
+  const raw = readJsonFile<unknown>(filePath, null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { lastSyncedAt: null, lastCloudUrl: null };
+  }
+  const record = raw as { lastSyncedAt?: unknown; lastCloudUrl?: unknown; snapshotEtag?: unknown; snapshotExportedAt?: unknown };
+  return {
+    lastSyncedAt: typeof record.lastSyncedAt === 'string' ? record.lastSyncedAt : null,
+    lastCloudUrl: typeof record.lastCloudUrl === 'string' ? record.lastCloudUrl : null,
+    ...(typeof record.snapshotExportedAt === 'string' ? { snapshotExportedAt: record.snapshotExportedAt } : {}),
+    ...(typeof record.snapshotEtag === 'string' ? { snapshotEtag: record.snapshotEtag } : {}),
+  };
 }
 
 function readWishlistItems(filePath: string): WishlistItem[] {
@@ -456,6 +555,16 @@ function enrichCollectionEntries(
 ): { items: EnrichedCollectionEntry[]; summary: CollectionPortfolioSummary } {
   const summaries = getPriceSummaries(db);
   const communitySummaries = getCommunitySummaries(db);
+  // 同一个 gameId 可能对应多份收藏（不同版本 / 已售副本），单次调用内复用 eshop 汇总，
+  // 避免 N 条收藏重复查 N 次数据库。
+  const eshopCache = new Map<string, ReturnType<typeof getEshopSummary>>();
+  const eshopSummaryFor = (gameId: string): ReturnType<typeof getEshopSummary> => {
+    const cached = eshopCache.get(gameId);
+    if (cached) return cached;
+    const value = getEshopSummary(db, gameId);
+    eshopCache.set(gameId, value);
+    return value;
+  };
   const items = entries.map((entry): EnrichedCollectionEntry => {
     const game = findGame(db, entry.slug);
     const summary = game ? summaries.get(game.id) ?? null : null;
@@ -498,7 +607,7 @@ function enrichCollectionEntries(
       ns2UpgradeHint = '钥匙卡首次需联网下载完整内容，二手残值低于完整实体卡';
     }
 
-    const eshopSummary = game ? getEshopSummary(db, game.id) : null;
+    const eshopSummary = game ? eshopSummaryFor(game.id) : null;
     const eshopLowestRaw = eshopSummary?.lowest?.cnyPrice ?? null;
     const eshopHkRaw = eshopSummary?.hongKong?.cnyPrice ?? null;
 
@@ -712,6 +821,17 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   let claimOrchestrator: ClaimOrchestrator | null = null;
   let claimRunning = false;
   let claimHalted = false;
+  /** P0-1：/api/local/pdd/* 的浏览器操作互斥门（并发冲突直接 409）。 */
+  let pddOperationBusy = false;
+  /**
+   * 今日已执行的领券次数缓存。
+   *
+   * `-1` 表示「尚未统计」，此时按 `claim-history.json` 里的本地日期聚合回填；
+   * 登出 / 重建编排器都会沿用该值，绝不因为 logout 把当日配额清零。
+   */
+  let claimUsedToday = -1;
+  /** 上面这份缓存的所属本地日期；跨天后自动失效，回到按 history 重新聚合。 */
+  let claimUsedTodayDate = '';
 
   const ensurePddAdapter = (): PddCoreAdapter => {
     if (!pddAdapter) {
@@ -720,12 +840,61 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     return pddAdapter;
   };
 
+  /** 从 `claim-history.json` 聚合今日（本地日期）已执行次数。 */
+  const countHistoryToday = (): number => {
+    const today = localDayKey(new Date());
+    let count = 0;
+    for (const entry of readClaimHistory()) {
+      const at = Date.parse(entry.finishedAt);
+      if (!Number.isFinite(at)) continue;
+      if (localDayKey(new Date(at)) === today) count += 1;
+    }
+    return count;
+  };
+
+  const usedToday = (): number =>
+    claimUsedToday >= 0 && claimUsedTodayDate === localDayKey(new Date())
+      ? claimUsedToday
+      : countHistoryToday();
+
+  const remainingQuotaNow = (): number => {
+    if (claimOrchestrator) return claimOrchestrator.remainingQuota;
+    return Math.max(0, claimPolicy.dailyLimit - usedToday());
+  };
+
+  /** 记住编排器当前已用配额，供登出 / 重建后回填（单日配额是红线，不能清零）。 */
+  const rememberDailyUsage = (): void => {
+    if (!claimOrchestrator) return;
+    claimUsedToday = Math.max(0, claimPolicy.dailyLimit - claimOrchestrator.remainingQuota);
+    claimUsedTodayDate = localDayKey(new Date());
+  };
+
   const ensureClaimOrchestrator = (adapter: PddCoreAdapter): ClaimOrchestrator => {
     if (!claimOrchestrator) {
-      claimOrchestrator = new ClaimOrchestrator({ adapter, policy: claimPolicy });
+      claimOrchestrator = new ClaimOrchestrator({
+        adapter,
+        policy: claimPolicy,
+        initialTodayCount: usedToday(),
+      });
     }
     return claimOrchestrator;
   };
+
+  /** P0-1：获取 / 释放 PDD 浏览器操作互斥门。 */
+  const beginPddOperation = (): boolean => {
+    if (pddOperationBusy) return false;
+    pddOperationBusy = true;
+    return true;
+  };
+
+  const endPddOperation = (): void => {
+    pddOperationBusy = false;
+  };
+
+  const pddBusyResponse = () => ({
+    ok: false,
+    error: { code: 'INTERNAL', message: '拼多多操作正在执行，请稍后再试' },
+  });
 
   const isClaimHalted = (): boolean => claimHalted || sessionMachine.state === 'NEED_VERIFY';
 
@@ -757,12 +926,15 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   };
 
   /** 把适配器的会话快照同步到 sidecar 自己的状态机（仅做合法跃迁）。 */
-  const applyAdapterSession = (target: QrLoginSession): void => {
+  const applyAdapterSessionTransition = (target: QrLoginSession): void => {
     const machine = sessionMachine;
     if (machine.state === target.state) return;
     try {
       switch (target.state) {
         case 'IDLE':
+          // P1：绝不拿适配器的 IDLE 静默覆盖 NEED_VERIFY——那会把「需要人工完成验证」
+          // 的硬熔断清掉，让后续领券 / 提醒误以为会话健康。只有用户显式登出才重置。
+          if (machine.state === 'NEED_VERIFY') return;
           machine.reset();
           return;
         case 'QR_READY':
@@ -813,6 +985,21 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     }
   };
 
+  /**
+   * 应用适配器快照，并在会话确实恢复到健康态后解除领券熔断。
+   *
+   * 人工在浏览器里完成验证后，适配器会先回到 SCANNING / LOGGED_IN；此时若仍保留
+   * `claimHalted` 与编排器的旧 `stopped` 标记，下一次 `/api/local/pdd/claim/run`
+   * 会立刻空转中止。这里统一复位。
+   */
+  const applyAdapterSession = (target: QrLoginSession): void => {
+    applyAdapterSessionTransition(target);
+    if (sessionMachine.state !== 'NEED_VERIFY' && claimHalted) {
+      claimHalted = false;
+      claimOrchestrator?.resume();
+    }
+  };
+
   const forceNeedVerify = (reason: VerifyReason = 'unknown'): void => {
     const machine = sessionMachine;
     if (machine.state === 'NEED_VERIFY') return;
@@ -846,6 +1033,14 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   };
 
   const app = new Hono();
+
+  // P1 安全加固：本机服务绝不允许被任何页面 iframe 嵌入（防点击劫持）。
+  // 中间件必须最先注册，这样静态资源、公开只读 API 与 /api/local/* 都会带上这两个头。
+  app.use('*', async (c, next) => {
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Content-Security-Policy', "frame-ancestors 'none'");
+    await next();
+  });
 
   // ADR-1：强制校验 Host / Origin / 一次性 Bearer Token 保护所有本地敏感 API
   app.use('/api/local/*', async (c, next) => {
@@ -956,7 +1151,8 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         anonymousShareCount: alertsConfig.anonymousShareCount,
       },
       sessionState,
-      halted: sessionState === 'NEED_VERIFY',
+      // 与 /api/local/pdd/claim/history 使用同一判据，避免两个接口对「是否熔断」给出不同答案。
+      halted: isClaimHalted(),
       session: sessionMachine.snapshot,
       lastDelivery: readLastDelivery(alertDeliveryPath),
       scheduler: {
@@ -984,16 +1180,44 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     if (!sourceBase) {
       return c.json({ error: 'INVALID_CLOUD_URL', message: '云端地址必须以 http:// 或 https:// 开头' }, 400);
     }
+    // P1 SSRF 防护：只允许与配置同源，或公开 https 地址（拒绝回环 / 内网 / 云元数据）。
+    if (!isSafeSyncTarget(sourceBase, cloudApiBase)) {
+      return c.json(
+        {
+          error: 'UNSAFE_SYNC_TARGET',
+          message: '同步目标不在允许范围内：仅支持与已配置云端同源，或公开 https 地址',
+        },
+        400,
+      );
+    }
+    // P1 ETag 优化：同一云端地址的历史快照若带 ETag，下次带上 If-None-Match 走 304 短路。
+    const existingMeta = readSyncMeta(syncMetaPath);
+    const ifNoneMatch =
+      existingMeta.lastCloudUrl === sourceBase && existingMeta.snapshotEtag
+        ? existingMeta.snapshotEtag
+        : null;
     let response: Response;
     try {
       response = await fetchImpl(`${sourceBase}/api/snapshot`, {
-        headers: { accept: 'application/json' },
+        headers: {
+          accept: 'application/json',
+          ...(ifNoneMatch ? { 'if-none-match': ifNoneMatch } : {}),
+        },
         signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {
       const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message : '';
       const detail = error instanceof Error ? `${error.message}${cause ? ` (${cause})` : ''}` : '网络请求失败';
       return c.json({ error: 'SYNC_NETWORK_ERROR', message: `无法连接云端快照：${detail}` }, 502);
+    }
+    if (response.status === 304 && ifNoneMatch) {
+      // 云端快照未变化：直接跳过本地 SQLite 重导，只刷新同步时间。
+      const meta = writeSyncMeta(syncMetaPath, {
+        lastCloudUrl: sourceBase,
+        snapshotExportedAt: existingMeta.snapshotExportedAt,
+        snapshotEtag: ifNoneMatch,
+      });
+      return c.json({ ok: true, notModified: true, imported: null, meta, stats: getStats(db) });
     }
     if (!response.ok) {
       return c.json(
@@ -1025,8 +1249,9 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     const meta = writeSyncMeta(syncMetaPath, {
       lastCloudUrl: sourceBase,
       snapshotExportedAt: snapshot.exportedAt,
+      snapshotEtag: response.headers.get('etag'),
     });
-    return c.json({ ok: true, imported, meta, stats: getStats(db) });
+    return c.json({ ok: true, notModified: false, imported, meta, stats: getStats(db) });
   });
 
   app.get('/api/local/wallet', (c) => {
@@ -1400,51 +1625,68 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   });
 
   app.post('/api/local/pdd/qr/start', async (c) => {
-    const adapter = ensurePddAdapter();
-    const result = await adapter.startQrLogin();
-    if (!result.ok) {
-      await syncSessionFromAdapter(adapter).catch(() => undefined);
-      if (result.error.code === 'NEED_VERIFY') claimHalted = true;
-      return c.json({ ok: false, session: sessionMachine.snapshot, error: result.error });
+    if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
+    try {
+      const adapter = ensurePddAdapter();
+      const result = await adapter.startQrLogin();
+      if (!result.ok) {
+        await syncSessionFromAdapter(adapter).catch(() => undefined);
+        if (result.error.code === 'NEED_VERIFY') claimHalted = true;
+        return c.json({ ok: false, session: sessionMachine.snapshot, error: result.error });
+      }
+      applyAdapterSession(result.value);
+      return c.json({ ok: true, session: sessionMachine.snapshot });
+    } finally {
+      endPddOperation();
     }
-    applyAdapterSession(result.value);
-    return c.json({ ok: true, session: sessionMachine.snapshot });
   });
 
   app.get('/api/local/pdd/qr/poll', async (c) => {
-    const adapter = ensurePddAdapter();
-    const requested = c.req.query('sessionId')?.trim() ?? '';
-    let sessionId = requested;
-    if (!sessionId) {
-      const snapshot = await adapter.getSessionSnapshot();
-      sessionId = snapshot.ok ? snapshot.value.sessionId : sessionMachine.snapshot.sessionId;
-    } else if (sessionId === sessionMachine.snapshot.sessionId) {
-      // sidecar 与适配器各自维护状态机；对外返回的是 sidecar 快照，
-      // 轮询时把 sidecar 的 sessionId 映射到适配器当前会话，避免双状态机 id 不一致。
-      const snapshot = await adapter.getSessionSnapshot();
-      if (snapshot.ok && snapshot.value.sessionId !== sessionId) sessionId = snapshot.value.sessionId;
+    if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
+    try {
+      const adapter = ensurePddAdapter();
+      const requested = c.req.query('sessionId')?.trim() ?? '';
+      let sessionId = requested;
+      if (!sessionId) {
+        const snapshot = await adapter.getSessionSnapshot();
+        sessionId = snapshot.ok ? snapshot.value.sessionId : sessionMachine.snapshot.sessionId;
+      } else if (sessionId === sessionMachine.snapshot.sessionId) {
+        // sidecar 与适配器各自维护状态机；对外返回的是 sidecar 快照，
+        // 轮询时把 sidecar 的 sessionId 映射到适配器当前会话，避免双状态机 id 不一致。
+        const snapshot = await adapter.getSessionSnapshot();
+        if (snapshot.ok && snapshot.value.sessionId !== sessionId) sessionId = snapshot.value.sessionId;
+      }
+      const result = await adapter.pollQrLogin(sessionId);
+      if (!result.ok) {
+        await syncSessionFromAdapter(adapter).catch(() => undefined);
+        if (result.error.code === 'NEED_VERIFY') claimHalted = true;
+        return c.json({ ok: false, session: sessionMachine.snapshot, error: result.error });
+      }
+      applyAdapterSession(result.value);
+      return c.json({ ok: true, session: sessionMachine.snapshot });
+    } finally {
+      endPddOperation();
     }
-    const result = await adapter.pollQrLogin(sessionId);
-    if (!result.ok) {
-      await syncSessionFromAdapter(adapter).catch(() => undefined);
-      if (result.error.code === 'NEED_VERIFY') claimHalted = true;
-      return c.json({ ok: false, session: sessionMachine.snapshot, error: result.error });
-    }
-    applyAdapterSession(result.value);
-    return c.json({ ok: true, session: sessionMachine.snapshot });
   });
 
   app.post('/api/local/pdd/logout', async (c) => {
-    const adapter = ensurePddAdapter();
-    const result = await adapter.logout();
-    sessionMachine.reset();
-    claimHalted = false;
-    claimOrchestrator = null;
-    return c.json({
-      ok: result.ok,
-      session: sessionMachine.snapshot,
-      ...(result.ok ? {} : { error: result.error }),
-    });
+    if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
+    try {
+      const adapter = ensurePddAdapter();
+      const result = await adapter.logout();
+      sessionMachine.reset();
+      claimHalted = false;
+      // P0-5 红线：登出只清会话，绝不清当日已用配额。先把已用次数记下来再重建编排器。
+      rememberDailyUsage();
+      claimOrchestrator = null;
+      return c.json({
+        ok: result.ok,
+        session: sessionMachine.snapshot,
+        ...(result.ok ? {} : { error: result.error }),
+      });
+    } finally {
+      endPddOperation();
+    }
   });
 
   app.post('/api/local/pdd/wallet/sync', async (c) => {
@@ -1455,28 +1697,33 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         error: { code: 'NEED_VERIFY', message: PDD_NEED_VERIFY_MESSAGE },
       });
     }
-    const adapter = ensurePddAdapter();
-    const result = await adapter.readCouponWallet();
-    if (!result.ok) {
-      if (result.error.code === 'NEED_VERIFY') {
-        claimHalted = true;
-        await syncSessionFromAdapter(adapter).catch(() => undefined);
-        if (sessionMachine.state !== 'NEED_VERIFY') forceNeedVerify('unknown');
+    if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
+    try {
+      const adapter = ensurePddAdapter();
+      const result = await adapter.readCouponWallet();
+      if (!result.ok) {
+        if (result.error.code === 'NEED_VERIFY') {
+          claimHalted = true;
+          await syncSessionFromAdapter(adapter).catch(() => undefined);
+          if (sessionMachine.state !== 'NEED_VERIFY') forceNeedVerify('unknown');
+        }
+        return c.json({
+          ok: false,
+          halted: result.error.code === 'NEED_VERIFY',
+          error: result.error,
+        });
       }
-      return c.json({
-        ok: false,
-        halted: result.error.code === 'NEED_VERIFY',
-        error: result.error,
-      });
+      const existing = readWallet();
+      const byId = new Map<string, CouponItem>();
+      for (const item of existing?.items ?? []) byId.set(item.id, item);
+      for (const item of result.value.items) byId.set(item.id, item);
+      const label = result.value.accountLabel?.trim() || existing?.accountLabel || '本机券包';
+      const wallet = buildWallet(label, Array.from(byId.values()));
+      writeJsonFileAtomic(walletPath, wallet);
+      return c.json({ ok: true, wallet, syncedCount: result.value.items.length });
+    } finally {
+      endPddOperation();
     }
-    const existing = readWallet();
-    const byId = new Map<string, CouponItem>();
-    for (const item of existing?.items ?? []) byId.set(item.id, item);
-    for (const item of result.value.items) byId.set(item.id, item);
-    const label = result.value.accountLabel?.trim() || existing?.accountLabel || '本机券包';
-    const wallet = buildWallet(label, Array.from(byId.values()));
-    writeJsonFileAtomic(walletPath, wallet);
-    return c.json({ ok: true, wallet, syncedCount: result.value.items.length });
   });
 
   app.post('/api/local/pdd/claim/run', async (c) => {
@@ -1506,10 +1753,23 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       });
     }
     const entries = Array.from(new Set(parsed.data.entries ?? [...PDD_CLAIM_ENTRIES]));
+    // P0-1：与 qr / wallet 操作共用同一道互斥门，浏览器操作绝不并发。
+    if (!beginPddOperation()) {
+      return c.json(
+        {
+          ok: false,
+          halted: isClaimHalted(),
+          error: { code: 'INTERNAL', message: '拼多多操作正在执行，请稍后再试' },
+        },
+        409,
+      );
+    }
     claimRunning = true;
     try {
       const adapter = ensurePddAdapter();
       const orchestrator = ensureClaimOrchestrator(adapter);
+      // 会话已经人工恢复、但编排器仍停留在旧的熔断态时，先复位，避免本轮直接空转。
+      if (orchestrator.halted && !isClaimHalted()) orchestrator.resume();
       const queuedKeys = new Set(
         orchestrator.queue.map((task) => `${task.entry}:${task.couponId ?? ''}`),
       );
@@ -1573,14 +1833,16 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         ...(halted ? { error: { code: 'NEED_VERIFY', message: PDD_NEED_VERIFY_MESSAGE } } : {}),
       });
     } finally {
+      rememberDailyUsage();
       claimRunning = false;
+      endPddOperation();
     }
   });
 
   app.get('/api/local/pdd/claim/history', (c) => {
     return c.json({
       history: readClaimHistory(),
-      remainingQuota: claimOrchestrator ? claimOrchestrator.remainingQuota : claimPolicy.dailyLimit,
+      remainingQuota: remainingQuotaNow(),
       dailyLimit: claimPolicy.dailyLimit,
       halted: isClaimHalted(),
       running: claimRunning,
@@ -1634,6 +1896,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         claimOrchestrator?.resume();
       } else if (parsed.data.action === 'logout') {
         claimHalted = false;
+        rememberDailyUsage();
         claimOrchestrator = null;
       }
       return c.json(sessionMachine.snapshot);

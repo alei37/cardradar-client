@@ -6,6 +6,8 @@ import {
   findForbiddenKeys,
   pushObservationBatch,
   sanitizeObservation,
+  sanitizeObservationText,
+  sanitizeObservationUrl,
   type ObservationReport,
 } from '../../packages/pdd-core/src/index.ts';
 
@@ -60,6 +62,48 @@ test('non-finite prices are normalised to null', () => {
   const clean = sanitizeObservation(observation({ finalPrice: Number.NaN, listPrice: Number.POSITIVE_INFINITY }));
   assert.equal(clean.finalPrice, null);
   assert.equal(clean.listPrice, null);
+});
+
+test('url is reduced to origin + pathname + whitelisted goods_id', () => {
+  const trimmed = sanitizeObservation({
+    ...observation(),
+    url: 'https://mobile.yangkeduo.com/goods.html?goods_id=123456&refer_share_id=secret&_oak_share=x#frag',
+  });
+  assert.equal(trimmed.url, 'https://mobile.yangkeduo.com/goods.html?goods_id=123456');
+
+  const noGoodsId = sanitizeObservation({
+    ...observation(),
+    url: 'https://mobile.yangkeduo.com/coupon_center.html?token=abc&_oak_share_snapshot_num=99',
+  });
+  assert.equal(noGoodsId.url, 'https://mobile.yangkeduo.com/coupon_center.html');
+
+  // 非 http(s) 或不可解析：整条 url 直接丢弃。
+  assert.equal('url' in sanitizeObservation({ ...observation(), url: 'not-a-url' }), false);
+  assert.equal('url' in sanitizeObservation({ ...observation(), url: 'file:///etc/passwd' }), false);
+  assert.equal(sanitizeObservationUrl(undefined), null);
+  assert.equal(sanitizeObservationUrl('https://mobile.yangkeduo.com/goods.html?goods_id=../etc'), 'https://mobile.yangkeduo.com/goods.html');
+});
+
+test('title and couponText mask phone numbers and are truncated', () => {
+  const withPhone = sanitizeObservation({
+    ...observation(),
+    title: '13800138000 满200减30 港版',
+    couponText: '满200减30 联系 13911112222 领取',
+  });
+  assert.equal(withPhone.title.includes('13800138000'), false);
+  assert.equal(withPhone.title.includes('pdd***xx'), true);
+  assert.equal(withPhone.couponText?.includes('13911112222'), false);
+  assert.equal(withPhone.couponText?.includes('pdd***xx'), true);
+
+  const longTitle = `13800138000 满200减30 ${'很长的标题文案'.repeat(40)}`;
+  const truncated = sanitizeObservation({ ...observation(), title: longTitle });
+  assert.equal(truncated.title.length, 120);
+  assert.equal(truncated.title.startsWith('pdd***xx'), true);
+  assert.equal(truncated.title.includes('13800138000'), false);
+
+  assert.equal(sanitizeObservationText('满100减10', 4), '满100');
+  assert.equal(sanitizeObservationText(42), null);
+  assert.equal(sanitizeObservationText('   '), null);
 });
 
 test('batch carries producer, generated id, timestamp and sanitised rows', () => {

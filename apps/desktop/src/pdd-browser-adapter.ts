@@ -78,9 +78,14 @@ const COUPON_TYPES: readonly CouponType[] = [
 /** 登录态 Cookie 名称（只用于判断是否已登录，绝不输出值）。 */
 const LOGIN_COOKIE_NAMES = new Set(['PDDAccessToken', 'pdd_user_id', 'pdd_user_uin']);
 
-/** 支付 / 下单 / 加购 / 积分兑换等按钮文案：命中即拒绝点击。 */
+/**
+ * 支付 / 下单 / 加购 / 积分兑换 / 付费会员等按钮文案：命中即拒绝点击。
+ *
+ * 其中「开通 / 续费 / 自动扣费 / 月卡 / 省钱月卡 / 体验卡 / 试用」覆盖所有
+ * 会把用户拖进付费订阅的入口——即使文案里带着「领取」也一律不点。
+ */
 const UNSAFE_CLAIM_PATTERN =
-  /支付|付款|下单|购买|结算|开通|续费|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|月卡开通|绑定银行卡|实付|加购|加入购物车|购物车/i;
+  /支付|付款|下单|购买|结算|开通|续费|自动扣费|试用|体验卡|省钱月卡|月卡|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|绑定银行卡|实付|加购|加入购物车|购物车/i;
 
 /** 明确的免费领券按钮文案。 */
 const SAFE_FREE_CLAIM_PHRASES = [
@@ -99,6 +104,15 @@ const SAFE_FREE_CLAIM_PHRASES = [
 /** 已领取 / 已使用等状态文案，不能被当成可点击的免费领券按钮。 */
 const NON_CLAIMABLE_STATUS_PATTERN = /已领取|已使用|已核销|已过期|已失效|已抢光|去使用|立即使用|可使用|待领取|未领取/;
 
+/** 点击后出现的失败提示：命中即判定本次领券失败，绝不写入券包。 */
+const CLAIM_FAILURE_PATTERN = /活动太火爆|已抢光|已领完|请稍后再试|暂不可领/;
+
+/** 点击后目标按钮 / 券卡片上的成功状态文案。 */
+const CLAIM_SUCCESS_PATTERN = /已领取|去使用|领取成功|已发放/;
+
+/** 页面级成功 toast（比「去使用」更窄，避免被页面上其它已领券卡片误命中）。 */
+const CLAIM_SUCCESS_TOAST_PATTERN = /领取成功|已发放|已放入券包|已存入/;
+
 const QR_SELECTORS = [
   'img.qr-img',
   '.qr-code img',
@@ -111,7 +125,13 @@ const QR_SELECTORS = [
 
 const QR_EXPIRED_PATTERN = /二维码已过期|二维码已失效|二维码失效|重新获取二维码|点击刷新/;
 const QR_SCANNED_PATTERN = /已扫码|扫描成功|请在手机上确认|请在手机端确认/;
-const LOGIN_REQUIRED_PATTERN = /请先登录|请登录|扫码登录|立即登录|登录后(?:查看|领取|使用)/;
+/**
+ * 「未登录」判定。
+ *
+ * 早期版本把泛化的「扫码登录」「请登录」也当成未登录证据，结果登录页页脚的正常入口
+ * 文案也会触发误判，导致 healthy 会话被误熔断。这里只保留语义明确的三种说法。
+ */
+const LOGIN_REQUIRED_PATTERN = /请先登录|立即登录|登录后(?:查看|领取|使用)/;
 const COUPON_PAGE_HINT_PATTERN = /优惠券|满\s*\d+\s*减|折扣券|暂无优惠券|领券/;
 
 const VERIFY_STOP_MESSAGE = '检测到拼多多安全验证，已停止自动操作，请在浏览器中手动完成验证';
@@ -126,6 +146,25 @@ const DESKTOP_CHROMIUM_ARGS: readonly string[] = [
   '--disable-features=Translate,MediaRouter',
   '--mute-audio',
   '--hide-scrollbars',
+];
+
+/** 验证码 / 滑块组件常见选择器（运行时在页面内一次性扫描）。 */
+const VERIFY_WIDGET_SELECTORS: readonly string[] = [
+  '#nc_1_wrapper',
+  '#nc_1_n1z',
+  '[class*="captcha"]',
+  '[id*="captcha"]',
+  '[class*="slider-verify"]',
+  '[class*="verify-slider"]',
+  '[class*="nc-container"]',
+];
+
+/** 验证页 URL 路由（第一层）→ 具体原因。 */
+const VERIFY_URL_RULES: ReadonlyArray<{ pattern: RegExp; reason: VerifyReason }> = [
+  { pattern: /psnl_verification/i, reason: 'risk_control' },
+  { pattern: /\/(?:verify|verification)(?:[./?#_-]|$)/i, reason: 'risk_control' },
+  { pattern: /\/captcha(?:[./?#_-]|$)/i, reason: 'captcha' },
+  { pattern: /\/(?:risk|risk-control|risk_control)(?:[./?#_-]|$)/i, reason: 'risk_control' },
 ];
 
 export const BROWSER_NOT_FOUND_MESSAGE =
@@ -154,6 +193,13 @@ export interface DesktopElementHandle {
   screenshot(options: { encoding: 'base64'; type: 'png' }): Promise<string>;
 }
 
+/** 子 frame（验证码 / 滑块经常嵌在 iframe 里，主文档读不到文案）。 */
+export interface DesktopFrame {
+  text?(): Promise<string>;
+  content?(): Promise<string>;
+  evaluate?<T>(fn: (...args: any[]) => T | Promise<T>, ...args: any[]): Promise<T>;
+}
+
 export interface DesktopPage {
   goto(
     url: string,
@@ -168,6 +214,13 @@ export interface DesktopPage {
   close?(): Promise<void>;
   isClosed?(): boolean;
   waitForSelector?(selector: string, options?: { timeout?: number; visible?: boolean }): Promise<unknown>;
+  frames?(): DesktopFrame[];
+}
+
+/** 浏览器进程句柄：仅用于关停兜底强杀，不参与任何页面操作。 */
+export interface DesktopBrowserProcess {
+  pid?: number;
+  kill(signal?: NodeJS.Signals | string): boolean;
 }
 
 export interface DesktopBrowser {
@@ -176,6 +229,7 @@ export interface DesktopBrowser {
   deleteCookie(...cookies: DesktopBrowserCookie[]): Promise<void>;
   close(): Promise<void>;
   isConnected?(): boolean;
+  process?(): DesktopBrowserProcess | null;
 }
 
 export interface DesktopBrowserLaunchOptions {
@@ -303,16 +357,32 @@ const VERIFY_TEXT_RULES: ReadonlyArray<{ pattern: RegExp; reason: VerifyReason }
 export function detectVerificationPage(
   url: string,
   bodyText: string,
+  hints: string | readonly string[] = '',
 ): { needVerify: boolean; reason: VerifyReason | null } {
   const urlText = typeof url === 'string' ? url : '';
   const body = typeof bodyText === 'string' ? bodyText : '';
-  if (/psnl_verification/i.test(urlText)) {
-    return { needVerify: true, reason: 'risk_control' };
-  }
-  for (const rule of VERIFY_TEXT_RULES) {
-    if (rule.pattern.test(body)) {
+  const extra = (Array.isArray(hints) ? hints : [hints])
+    .filter((item): item is string => typeof item === 'string')
+    .join('\n');
+
+  // 第一层：URL 路由（/verify、/captcha、/risk、psnl_verification ...）。
+  for (const rule of VERIFY_URL_RULES) {
+    if (rule.pattern.test(urlText)) {
       return { needVerify: true, reason: rule.reason };
     }
+  }
+  // 第二层：主文档 + 子 frame 文本指纹。
+  const text = `${body}\n${extra}`;
+  for (const rule of VERIFY_TEXT_RULES) {
+    if (rule.pattern.test(text)) {
+      return { needVerify: true, reason: rule.reason };
+    }
+  }
+  // 第三层：DOM 指纹（验证码容器 / 滑块容器选择器由运行时拼成字符串传进来）。
+  const widgetHints = extra.toLowerCase();
+  if (widgetHints.length > 0 && /verification-widget:/.test(widgetHints)) {
+    const reason: VerifyReason = /slider|nc_1/.test(widgetHints) ? 'slider' : 'captcha';
+    return { needVerify: true, reason };
   }
   return { needVerify: false, reason: null };
 }
@@ -530,6 +600,7 @@ interface DomNodeLike {
 interface DomDocumentLike {
   body?: { innerText?: string; textContent?: string | null };
   querySelectorAll(selector: string): ArrayLike<DomNodeLike>;
+  querySelector?: (selector: string) => DomNodeLike | null;
 }
 
 function getDomDocument(): DomDocumentLike | null {
@@ -540,6 +611,34 @@ function getDomDocument(): DomDocumentLike | null {
 function cardradarReadBodyText(): string {
   const doc = getDomDocument();
   return doc?.body?.innerText ?? doc?.body?.textContent ?? '';
+}
+
+/**
+ * 读取单个元素**实时** `innerText`。
+ *
+ * 拼多多列表页会复用 DOM 节点：候选按钮在收集时是「立即领取」，几百毫秒后可能
+ * 被复用成「开通月卡」。点击前必须重新读一次实时文案再校验。
+ */
+function cardradarReadElementText(selector: string): string {
+  const doc = getDomDocument();
+  const target = typeof selector === 'string' ? (doc?.querySelector?.(selector) ?? null) : null;
+  if (!target) return '';
+  return (target.innerText ?? target.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** 一次性扫描常见验证码 / 滑块容器，返回命中的选择器列表（DOM 指纹）。 */
+function cardradarDetectVerificationWidgets(): string[] {
+  const doc = getDomDocument();
+  if (!doc?.querySelector) return [];
+  const hits: string[] = [];
+  for (const selector of VERIFY_WIDGET_SELECTORS) {
+    try {
+      if (doc.querySelector(selector)) hits.push(selector);
+    } catch {
+      // 非法选择器在旧版 Chromium 上可能抛错，跳过即可。
+    }
+  }
+  return hits;
 }
 
 function cardradarCollectCouponCards(): string[] {
@@ -574,6 +673,8 @@ interface ClaimCandidate {
   text: string;
   cardText: string;
   selector: string;
+  /** 券卡片容器的选择器，用于点击后复读卡片实时状态。 */
+  cardSelector: string;
 }
 
 function cardradarCollectClaimCandidates(): ClaimCandidate[] {
@@ -593,7 +694,14 @@ function cardradarCollectClaimCandidates(): ClaimCandidate[] {
     const cardText = (card.innerText ?? card.textContent ?? text).replace(/\s+/g, ' ').trim();
     const attribute = `data-cardradar-claim-${index}`;
     node.setAttribute?.(attribute, '1');
-    out.push({ text, cardText, selector: `[${attribute}="1"]` });
+    const cardAttribute = `data-cardradar-card-${index}`;
+    card.setAttribute?.(cardAttribute, '1');
+    out.push({
+      text,
+      cardText,
+      selector: `[${attribute}="1"]`,
+      cardSelector: `[${cardAttribute}="1"]`,
+    });
   }
   return out;
 }
@@ -656,6 +764,61 @@ class PageShapeChangedError extends Error {
   }
 }
 
+/**
+ * 读取 Cookie 失败（CDP 异常 / 浏览器正在退出）。
+ *
+ * 绝不能把读失败伪装成 `[]`：那会被上层判定成 `NOT_LOGGED_IN`，把一次网络抖动
+ * 升级成「用户掉登录」，进而误触发熔断。
+ */
+class CookieReadError extends Error {
+  constructor() {
+    super('读取本机浏览器 Cookie 失败，请稍后重试（不会因此判定为未登录）');
+    this.name = 'CookieReadError';
+  }
+}
+
+/** ProfileLock 心跳失锁：必须立刻停手，绝不在失锁后继续驱动 Chromium。 */
+class LockLostError extends Error {
+  constructor() {
+    super('本机拼多多 Profile 锁心跳已丢失，浏览器已关闭，请重新登录后再试');
+    this.name = 'LockLostError';
+  }
+}
+
+/**
+ * 正在运行的浏览器进程表，只用于进程退出前的兜底强杀。
+ *
+ * CLI 收到 SIGINT / SIGTERM 后若 5 秒内没能优雅关停，就调用
+ * `forceKillDesktopBrowsers()` 把残留的无头 Chromium 全部 SIGKILL，避免留下
+ * 占着 Profile 目录的孤儿进程。
+ */
+const ACTIVE_BROWSERS = new Set<DesktopBrowser>();
+
+/** 兜底强杀所有本适配器启动的浏览器进程，返回被处理的进程数。 */
+export function forceKillDesktopBrowsers(): number {
+  let killed = 0;
+  for (const browser of ACTIVE_BROWSERS) {
+    const child = browser.process?.() ?? null;
+    if (!child || typeof child.kill !== 'function') continue;
+    try {
+      child.kill('SIGKILL');
+      killed += 1;
+    } catch {
+      // 进程已退出 / 无权结束，忽略即可。
+    }
+  }
+  ACTIVE_BROWSERS.clear();
+  return killed;
+}
+
+function rememberBrowser(browser: DesktopBrowser): void {
+  ACTIVE_BROWSERS.add(browser);
+}
+
+function forgetBrowser(browser: DesktopBrowser): void {
+  ACTIVE_BROWSERS.delete(browser);
+}
+
 // ---------------------------------------------------------------------------
 // 适配器
 // ---------------------------------------------------------------------------
@@ -699,6 +862,12 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   private page: DesktopPage | null = null;
   private lock: ProfileLock | null = null;
   private stopHeartbeat: (() => void) | null = null;
+  /** P0-4：心跳一旦丢失就置 true，后续操作立即返回 PROFILE_LOCKED。 */
+  private lockLost = false;
+  /** P0-1：串行操作锁链，保证同一时刻只有一个操作在驱动同一个 page。 */
+  private opChain: Promise<unknown> = Promise.resolve();
+  /** P0-1：并发调用 ensureBrowser 时只允许一次真实启动。 */
+  private launchingPromise: Promise<{ browser: DesktopBrowser; page: DesktopPage }> | null = null;
   private lastNotification: LocalNotification | null = null;
 
   constructor(options: DesktopChromiumAdapterOptions = {}) {
@@ -739,8 +908,12 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     });
     await lock.acquire({ waitMs: 0 });
     this.lock = lock;
+    this.lockLost = false;
     this.stopHeartbeat = lock.startHeartbeat(this.lockHeartbeatMs, () => {
       this.stopHeartbeat = null;
+      // P0-4：心跳丢失意味着本进程已不再持有 Profile，必须立刻停止驱动 Chromium。
+      this.lockLost = true;
+      void this.closeBrowserResources();
     });
   }
 
@@ -758,6 +931,44 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     }
   }
 
+  /** P0-1：把一次完整浏览器操作串到锁链尾部，绝不并发争用同一个 page。 */
+  private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.opChain.then(operation, operation);
+    this.opChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** P0-4：失锁后任何页面操作都必须立刻失败，绝不重新拉起浏览器。 */
+  private assertLockAlive(): void {
+    if (this.lockLost) throw new LockLostError();
+  }
+
+  /** 关闭页面与浏览器（不释放锁），供失锁兜底与 logout / dispose 复用。 */
+  private async closeBrowserResources(): Promise<void> {
+    const page = this.page;
+    this.page = null;
+    if (page?.close) {
+      try {
+        await page.close();
+      } catch {
+        // 忽略页面关闭失败，继续关闭浏览器。
+      }
+    }
+    const browser = this.browser;
+    this.browser = null;
+    this.launchingPromise = null;
+    if (!browser) return;
+    forgetBrowser(browser);
+    try {
+      await browser.close();
+    } catch {
+      // 忽略浏览器关闭失败，调用方继续释放锁。
+    }
+  }
+
   private resolveExecutablePath(hasCustomLauncher: boolean): string {
     if (this.options.executablePath) return this.options.executablePath;
     const env = this.options.env ?? process.env;
@@ -766,37 +977,73 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     return findBrowserExecutable(env, this.options.platform ?? process.platform);
   }
 
+  /**
+   * P0-1：确保浏览器与页面可用。
+   *
+   * 并发调用方共享同一个 `launchingPromise`，只会真正启动一次浏览器；启动前后都
+   * 复查 `lockLost`，绝不会在失锁后继续使用 Chromium。
+   */
   private async ensureBrowser(): Promise<{ browser: DesktopBrowser; page: DesktopPage }> {
-    if (!this.browser) {
+    this.assertLockAlive();
+    if (this.browser && this.page && !(this.page.isClosed?.() ?? false)) {
+      return { browser: this.browser, page: this.page };
+    }
+    if (this.launchingPromise) return this.launchingPromise;
+    const launch = this.launchBrowserAndPage();
+    this.launchingPromise = launch;
+    try {
+      return await launch;
+    } finally {
+      if (this.launchingPromise === launch) this.launchingPromise = null;
+    }
+  }
+
+  private async launchBrowserAndPage(): Promise<{ browser: DesktopBrowser; page: DesktopPage }> {
+    this.assertLockAlive();
+    let browser = this.browser;
+    if (!browser) {
       await this.acquireLock();
+      this.assertLockAlive();
       try {
         const launcher = this.options.browserLauncher ?? defaultBrowserLauncher;
         const executablePath = this.resolveExecutablePath(Boolean(this.options.browserLauncher));
-        const browser = await launcher({
+        browser = await launcher({
           executablePath,
           profileDir: this.profileDir,
           headless: this.options.headless ?? true,
           args: DESKTOP_CHROMIUM_ARGS,
         });
+        if (this.lockLost) {
+          // 启动期间锁被抢走：立刻关掉这个浏览器，绝不让它继续写 Profile。
+          try {
+            await browser.close();
+          } catch {
+            // 忽略关闭失败，抛失锁错误即可。
+          }
+          throw new LockLostError();
+        }
         this.browser = browser;
+        rememberBrowser(browser);
       } catch (error) {
         await this.releaseLock();
         throw error;
       }
     }
+    this.assertLockAlive();
     if (this.page && !(this.page.isClosed?.() ?? false)) {
-      return { browser: this.browser, page: this.page };
+      return { browser, page: this.page };
     }
     try {
-      const page = await this.browser.newPage();
+      const page = await browser.newPage();
       page.setDefaultTimeout?.(this.pageTimeoutMs);
       this.page = page;
-      return { browser: this.browser, page };
+      return { browser, page };
     } catch (error) {
       // 页面创建失败同样属于启动异常：关闭浏览器并释放 ProfileLock。
       const broken = this.browser;
       this.browser = null;
       if (broken) {
+        forgetBrowser(broken);
         try {
           await broken.close();
         } catch {
@@ -835,6 +1082,18 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
       return {
         ok: false,
         error: { code: 'PAGE_SHAPE_CHANGED', message: error.message, retryable: true },
+      };
+    }
+    if (error instanceof LockLostError) {
+      return {
+        ok: false,
+        error: { code: 'PROFILE_LOCKED', message: error.message, retryable: true },
+      };
+    }
+    if (error instanceof CookieReadError) {
+      return {
+        ok: false,
+        error: { code: 'NETWORK', message: error.message, retryable: true },
       };
     }
     if (error instanceof BrowserExecutableNotFoundError) {
@@ -893,7 +1152,11 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   }
 
   private async assertNoVerification(page: DesktopPage): Promise<void> {
-    const detection = detectVerificationPage(page.url(), await this.readBodyText(page));
+    const detection = detectVerificationPage(
+      page.url(),
+      await this.readBodyText(page),
+      await this.collectVerificationHints(page),
+    );
     if (detection.needVerify) {
       const reason = detection.reason ?? 'unknown';
       this.enterNeedVerify(reason);
@@ -901,11 +1164,57 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     }
   }
 
+  /**
+   * P0-3：三层验证页检测的运行时部分。
+   *
+   * 返回子 frame 文本与 DOM 指纹（验证码 / 滑块容器），交给纯函数 `detectVerificationPage`
+   * 统一判定；任何一层读取失败都不影响主文档判定。
+   */
+  private async collectVerificationHints(page: DesktopPage): Promise<string[]> {
+    const hints: string[] = [];
+    let frames: DesktopFrame[] = [];
+    try {
+      frames = page.frames?.() ?? [];
+    } catch {
+      frames = [];
+    }
+    for (const frame of frames.slice(0, 6)) {
+      try {
+        if (typeof frame.text === 'function') {
+          const text = await frame.text();
+          if (typeof text === 'string' && text.trim()) hints.push(text);
+          continue;
+        }
+        if (typeof frame.content === 'function') {
+          const content = await frame.content();
+          if (typeof content === 'string' && content.trim()) hints.push(content.replace(/<[^>]+>/g, ' '));
+        }
+      } catch {
+        // 子 frame 已分离 / 跨域时读不到，跳过。
+      }
+    }
+    try {
+      const widgets = await page.evaluate(cardradarDetectVerificationWidgets);
+      if (Array.isArray(widgets)) {
+        for (const selector of widgets) {
+          if (typeof selector === 'string' && selector.trim()) {
+            hints.push(`verification-widget:${selector}`);
+          }
+        }
+      }
+    } catch {
+      // 页面正在跳转时 evaluate 可能失败，交由主文档文本继续判断。
+    }
+    return hints;
+  }
+
   private async readCookies(browser: DesktopBrowser): Promise<DesktopBrowserCookie[]> {
     try {
-      return await browser.cookies();
+      const cookies = await browser.cookies();
+      return Array.isArray(cookies) ? cookies : [];
     } catch {
-      return [];
+      // P0-3：读 Cookie 失败是「可重试的读取异常」，绝不能伪造空数组误判未登录。
+      throw new CookieReadError();
     }
   }
 
@@ -978,73 +1287,79 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   // ---- PddCoreAdapter 实现 ----
 
   async startQrLogin(): Promise<AdapterResult<QrLoginSession>> {
-    try {
-      if (this.machine.state !== 'IDLE') this.machine.reset();
-      const { browser, page } = await this.ensureBrowser();
-      await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
-      await this.assertNoVerification(page);
+    return this.runExclusive(async () => {
+      try {
+        this.assertLockAlive();
+        if (this.machine.state !== 'IDLE') this.machine.reset();
+        const { browser, page } = await this.ensureBrowser();
+        await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        await this.assertNoVerification(page);
 
-      const cookies = await this.readCookies(browser);
-      if (this.hasLoginCookie(cookies)) {
-        const label = this.accountLabelFromCookies(cookies) ?? 'pdd***xx';
-        return { ok: true, value: this.enterLoggedIn(label) };
+        const cookies = await this.readCookies(browser);
+        if (this.hasLoginCookie(cookies)) {
+          const label = this.accountLabelFromCookies(cookies) ?? 'pdd***xx';
+          return { ok: true, value: this.enterLoggedIn(label) };
+        }
+
+        const qrImage = await this.captureQrImage(page);
+        if (!qrImage) throw new PageShapeChangedError('登录页未找到二维码，可能页面结构已变化');
+        await this.assertNoVerification(page);
+        return { ok: true, value: this.machine.start(qrImage) };
+      } catch (error) {
+        return this.toErrorResult(error);
       }
-
-      const qrImage = await this.captureQrImage(page);
-      if (!qrImage) throw new PageShapeChangedError('登录页未找到二维码，可能页面结构已变化');
-      await this.assertNoVerification(page);
-      return { ok: true, value: this.machine.start(qrImage) };
-    } catch (error) {
-      return this.toErrorResult(error);
-    }
+    });
   }
 
   async pollQrLogin(sessionId: string): Promise<AdapterResult<QrLoginSession>> {
-    try {
-      if (!sessionId || sessionId !== this.machine.snapshot.sessionId) {
-        return {
-          ok: false,
-          error: { code: 'INTERNAL', message: '扫码会话已失效，请重新生成二维码', retryable: false },
-        };
-      }
-      const snapshot = this.machine.snapshot;
-      if (snapshot.state === 'IDLE' || snapshot.state === 'EXPIRED') {
-        return { ok: true, value: snapshot };
-      }
-      if (!this.browser || !this.page) {
-        return { ok: true, value: snapshot };
-      }
-      const { browser, page } = await this.ensureBrowser();
-      await this.assertNoVerification(page);
-      if (this.machine.state === 'NEED_VERIFY' || this.machine.state === 'LOGGED_IN') {
-        return { ok: true, value: this.machine.snapshot };
-      }
-      if (this.machine.checkExpiry()) {
-        return { ok: true, value: this.machine.snapshot };
-      }
+    return this.runExclusive(async () => {
+      try {
+        this.assertLockAlive();
+        if (!sessionId || sessionId !== this.machine.snapshot.sessionId) {
+          return {
+            ok: false,
+            error: { code: 'INTERNAL', message: '扫码会话已失效，请重新生成二维码', retryable: false },
+          };
+        }
+        const snapshot = this.machine.snapshot;
+        if (snapshot.state === 'IDLE' || snapshot.state === 'EXPIRED') {
+          return { ok: true, value: snapshot };
+        }
+        if (!this.browser || !this.page) {
+          return { ok: true, value: snapshot };
+        }
+        const { browser, page } = await this.ensureBrowser();
+        await this.assertNoVerification(page);
+        if (this.machine.state === 'NEED_VERIFY' || this.machine.state === 'LOGGED_IN') {
+          return { ok: true, value: this.machine.snapshot };
+        }
+        if (this.machine.checkExpiry()) {
+          return { ok: true, value: this.machine.snapshot };
+        }
 
-      const cookies = await this.readCookies(browser);
-      const currentUrl = page.url();
-      const leftLoginPage = currentUrl.length > 0 && !currentUrl.includes('/login');
-      if (this.hasLoginCookie(cookies) || leftLoginPage) {
-        const label = this.accountLabelFromCookies(cookies) ?? 'pdd***xx';
-        return { ok: true, value: this.enterLoggedIn(label) };
-      }
+        const cookies = await this.readCookies(browser);
+        const currentUrl = page.url();
+        const leftLoginPage = currentUrl.length > 0 && !currentUrl.includes('/login');
+        if (this.hasLoginCookie(cookies) || leftLoginPage) {
+          const label = this.accountLabelFromCookies(cookies) ?? 'pdd***xx';
+          return { ok: true, value: this.enterLoggedIn(label) };
+        }
 
-      const bodyText = await this.readBodyText(page);
-      if (QR_EXPIRED_PATTERN.test(bodyText)) {
-        if (this.machine.canTransition('EXPIRED')) {
-          return { ok: true, value: this.machine.markExpired() };
+        const bodyText = await this.readBodyText(page);
+        if (QR_EXPIRED_PATTERN.test(bodyText)) {
+          if (this.machine.canTransition('EXPIRED')) {
+            return { ok: true, value: this.machine.markExpired() };
+          }
+          return { ok: true, value: this.machine.snapshot };
+        }
+        if (QR_SCANNED_PATTERN.test(bodyText) && this.machine.state === 'QR_READY') {
+          return { ok: true, value: this.machine.markScanned() };
         }
         return { ok: true, value: this.machine.snapshot };
+      } catch (error) {
+        return this.toErrorResult(error);
       }
-      if (QR_SCANNED_PATTERN.test(bodyText) && this.machine.state === 'QR_READY') {
-        return { ok: true, value: this.machine.markScanned() };
-      }
-      return { ok: true, value: this.machine.snapshot };
-    } catch (error) {
-      return this.toErrorResult(error);
-    }
+    });
   }
 
   async getSessionSnapshot(): Promise<AdapterResult<QrLoginSession>> {
@@ -1052,101 +1367,128 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   }
 
   async logout(): Promise<AdapterResult<void>> {
-    try {
-      if (this.browser) {
-        try {
-          const cookies = await this.browser.cookies();
-          if (cookies.length > 0) await this.browser.deleteCookie(...cookies);
-        } catch {
-          // Cookie 清理失败也要重置内存会话；绝不删除本机收藏 / 心愿单文件。
+    return this.runExclusive(async () => {
+      try {
+        if (this.browser && !this.lockLost) {
+          try {
+            const cookies = await this.browser.cookies();
+            if (cookies.length > 0) await this.browser.deleteCookie(...cookies);
+          } catch {
+            // Cookie 清理失败也要重置内存会话；绝不删除本机收藏 / 心愿单文件。
+          }
         }
+        this.machine.reset();
+        // P1：登出必须真正关掉无头浏览器并释放 ProfileLock，避免残留进程占着 Profile。
+        await this.closeBrowserResources();
+        await this.releaseLock();
+        return { ok: true, value: undefined };
+      } catch (error) {
+        return this.toErrorResult(error);
       }
-      this.machine.reset();
-      return { ok: true, value: undefined };
-    } catch (error) {
-      return this.toErrorResult(error);
-    }
+    });
   }
 
   async readCouponEntry(entry: ClaimEntry): Promise<AdapterResult<CouponItem[]>> {
-    try {
-      const { browser, page } = await this.ensureBrowser();
-      await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
-      await this.assertNoVerification(page);
+    return this.runExclusive(async () => {
+      try {
+        this.assertLockAlive();
+        const { browser, page } = await this.ensureBrowser();
+        await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        await this.assertNoVerification(page);
 
-      const cookies = await this.readCookies(browser);
-      const bodyText = await this.readBodyText(page);
-      if (!this.hasLoginCookie(cookies) || LOGIN_REQUIRED_PATTERN.test(bodyText)) {
-        throw new NotLoggedInError();
-      }
+        const cookies = await this.readCookies(browser);
+        const bodyText = await this.readBodyText(page);
+        if (!this.hasLoginCookie(cookies) || LOGIN_REQUIRED_PATTERN.test(bodyText)) {
+          throw new NotLoggedInError();
+        }
 
-      const raw = await this.readCouponCards(page);
-      await this.assertNoVerification(page);
-      const items = parseCouponCardsFromText(raw, entry, this.now());
-      if (items.length === 0 && raw.length === 0 && !COUPON_PAGE_HINT_PATTERN.test(bodyText)) {
-        throw new PageShapeChangedError('领券入口页未识别到券卡片');
+        const raw = await this.readCouponCards(page);
+        await this.assertNoVerification(page);
+        const items = parseCouponCardsFromText(raw, entry, this.now());
+        if (items.length === 0 && raw.length === 0 && !COUPON_PAGE_HINT_PATTERN.test(bodyText)) {
+          throw new PageShapeChangedError('领券入口页未识别到券卡片');
+        }
+        return { ok: true, value: items };
+      } catch (error) {
+        return this.toErrorResult(error);
       }
-      return { ok: true, value: items };
-    } catch (error) {
-      return this.toErrorResult(error);
-    }
+    });
   }
 
   async claimCoupon(entry: ClaimEntry, couponId: string): Promise<AdapterResult<CouponClaimResult>> {
     const startedAt = this.now().getTime();
-    try {
-      if (!couponId) {
-        return {
-          ok: false,
-          error: { code: 'INTERNAL', message: '缺少要领取的券 id', retryable: false },
-        };
-      }
-      const { browser, page } = await this.ensureBrowser();
-      await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
-      await this.assertNoVerification(page);
-
-      const cookies = await this.readCookies(browser);
-      if (!this.hasLoginCookie(cookies)) throw new NotLoggedInError();
-      const bodyText = await this.readBodyText(page);
-      if (LOGIN_REQUIRED_PATTERN.test(bodyText)) throw new NotLoggedInError();
-
-      const rawCandidates = await this.collectClaimCandidates(page);
-      await this.assertNoVerification(page);
-      const candidates = rawCandidates.filter(
-        (candidate) => candidate.text.trim().length > 0 && candidate.selector.trim().length > 0,
-      );
-      const matching = candidates.filter((candidate) =>
-        parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
-          (item) => item.id === couponId,
-        ),
-      );
-      // 只把仍未领取（pending_claim）的卡片纳入可点击候选，避免重复点击已领取券。
-      const claimable = matching.filter((candidate) =>
-        parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
-          (item) => item.id === couponId && item.status === 'pending_claim',
-        ),
-      );
-      const safeCandidates = claimable.filter(
-        (candidate) => isSafeFreeClaimButton(candidate.text) && !isUnsafeClaimButton(candidate.text),
-      );
-
-      if (safeCandidates.length === 0) {
-        const alreadyClaimed = matching.some((candidate) =>
-          /已领取|已使用|去使用/.test(`${candidate.text} ${candidate.cardText}`),
-        );
-        if (alreadyClaimed) {
-          const coupon =
-            parseCouponCardsFromText(
-              matching.map((candidate) => candidate.cardText),
-              entry,
-              this.now(),
-            ).find((item) => item.id === couponId) ?? null;
+    return this.runExclusive(async () => {
+      try {
+        this.assertLockAlive();
+        if (!couponId) {
           return {
-            ok: true,
-            value: this.buildClaimResult('already_claimed', coupon, '该券已领取，无需重复操作', startedAt),
+            ok: false,
+            error: { code: 'INTERNAL', message: '缺少要领取的券 id', retryable: false },
           };
         }
-        if (matching.length > 0) {
+        const { browser, page } = await this.ensureBrowser();
+        await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        await this.assertNoVerification(page);
+
+        const cookies = await this.readCookies(browser);
+        if (!this.hasLoginCookie(cookies)) throw new NotLoggedInError();
+        const bodyText = await this.readBodyText(page);
+        if (LOGIN_REQUIRED_PATTERN.test(bodyText)) throw new NotLoggedInError();
+
+        const rawCandidates = await this.collectClaimCandidates(page);
+        await this.assertNoVerification(page);
+        const candidates = rawCandidates.filter(
+          (candidate) => candidate.text.trim().length > 0 && candidate.selector.trim().length > 0,
+        );
+        const matching = candidates.filter((candidate) =>
+          parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
+            (item) => item.id === couponId,
+          ),
+        );
+        // 只把仍未领取（pending_claim）的卡片纳入可点击候选，避免重复点击已领取券。
+        const claimable = matching.filter((candidate) =>
+          parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
+            (item) => item.id === couponId && item.status === 'pending_claim',
+          ),
+        );
+        const safeCandidates = claimable.filter(
+          (candidate) => isSafeFreeClaimButton(candidate.text) && !isUnsafeClaimButton(candidate.text),
+        );
+
+        if (safeCandidates.length === 0) {
+          const alreadyClaimed = matching.some((candidate) =>
+            /已领取|已使用|去使用/.test(`${candidate.text} ${candidate.cardText}`),
+          );
+          if (alreadyClaimed) {
+            const coupon =
+              parseCouponCardsFromText(
+                matching.map((candidate) => candidate.cardText),
+                entry,
+                this.now(),
+              ).find((item) => item.id === couponId) ?? null;
+            return {
+              ok: true,
+              value: this.buildClaimResult('already_claimed', coupon, '该券已领取，无需重复操作', startedAt),
+            };
+          }
+          if (matching.length > 0) {
+            return {
+              ok: false,
+              error: {
+                code: 'INTERNAL',
+                message: '按钮文案未通过免费领券安全校验，已拒绝点击',
+                retryable: false,
+              },
+            };
+          }
+          return {
+            ok: true,
+            value: this.buildClaimResult('no_coupon_found', null, '入口页未找到指定免费券', startedAt),
+          };
+        }
+
+        const target = safeCandidates[0];
+        if (!target || !isSafeFreeClaimButton(target.text) || isUnsafeClaimButton(target.text)) {
           return {
             ok: false,
             error: {
@@ -1156,49 +1498,128 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
             },
           };
         }
+
+        // P0-2：点击前重新读取目标元素实时 innerText 复核，防止 DOM 被复用后点错按钮。
+        await this.assertLiveClaimButtonSafe(page, target);
+
+        // 点击前最后一次验证页检测；检测到验证立即停手，绝不自动点击。
+        await this.assertNoVerification(page);
+        await page.click(target.selector);
+        // 单次最多点击 1 个按钮；点击后立刻再次检测验证。
+        await this.assertNoVerification(page);
+
+        // P0-6：点击后复核结果，未确认成功一律按 failed 返回，绝不伪造 claimed。
+        const outcome = await this.verifyClaimOutcome(page, target, entry, couponId);
+        if (!outcome.confirmed) {
+          return {
+            ok: true,
+            value: this.buildClaimResult('failed', null, outcome.message, startedAt),
+          };
+        }
         return {
           ok: true,
-          value: this.buildClaimResult('no_coupon_found', null, '入口页未找到指定免费券', startedAt),
+          value: this.buildClaimResult('claimed', outcome.coupon, outcome.message, startedAt),
         };
+      } catch (error) {
+        return this.toErrorResult(error);
       }
+    });
+  }
 
-      const target = safeCandidates[0];
-      if (!target || !isSafeFreeClaimButton(target.text) || isUnsafeClaimButton(target.text)) {
-        return {
-          ok: false,
-          error: {
-            code: 'INTERNAL',
-            message: '按钮文案未通过免费领券安全校验，已拒绝点击',
-            retryable: false,
-          },
-        };
-      }
+  private async readElementText(page: DesktopPage, selector: string): Promise<string> {
+    if (!selector) return '';
+    const text = await page.evaluate(cardradarReadElementText, selector);
+    return typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : '';
+  }
 
-      // 点击前最后一次检测；检测到验证立即停手，绝不自动点击。
-      await this.assertNoVerification(page);
-      await page.click(target.selector);
-      // 单次最多点击 1 个按钮；点击后立刻再次检测验证。
-      await this.assertNoVerification(page);
-
-      const parsed =
-        parseCouponCardsFromText([target.cardText], entry, this.now()).find(
-          (item) => item.id === couponId,
-        ) ?? null;
-      const coupon: CouponItem | null = parsed
-        ? {
-            ...parsed,
-            status: 'available',
-            claimedAt: this.now().toISOString(),
-            requiresVerify: false,
-          }
-        : null;
-      return {
-        ok: true,
-        value: this.buildClaimResult('claimed', coupon, '已领取免费优惠券', startedAt),
-      };
-    } catch (error) {
-      return this.toErrorResult(error);
+  /**
+   * P0-2：点击前实时文案复核。
+   *
+   * 列表页会复用 DOM 节点，「立即领取」在点击瞬间可能已经变成「开通月卡」或「已领取」。
+   * 这里重新读一次实时文案，任何一项不满足就抛 `PAGE_SHAPE_CHANGED` 并且**不点击**。
+   */
+  private async assertLiveClaimButtonSafe(page: DesktopPage, target: ClaimCandidate): Promise<void> {
+    let liveText = '';
+    try {
+      liveText = await this.readElementText(page, target.selector);
+    } catch {
+      throw new PageShapeChangedError('点击前读取按钮实时文案失败，已拒绝点击');
     }
+    if (!liveText) {
+      throw new PageShapeChangedError('待点击按钮已不在页面上（DOM 已变化），已拒绝点击');
+    }
+    if (
+      isUnsafeClaimButton(liveText) ||
+      !isSafeFreeClaimButton(liveText) ||
+      NON_CLAIMABLE_STATUS_PATTERN.test(liveText)
+    ) {
+      throw new PageShapeChangedError('按钮文案在点击前发生变化（疑似被复用 / 已领取 / 付费入口），已拒绝点击');
+    }
+  }
+
+  /**
+   * P0-6：点击后结果复核。
+   *
+   * 只有出现成功信号（目标按钮 / 券卡片上的「已领取 / 去使用 / 领取成功 / 已发放」，
+   * 状态从 `pending_claim` 变为 `available`，或页面级成功 toast）才算 `claimed`；
+   * 命中失败提示或读不到任何成功迹象时，一律 `failed` 且不返回券，绝不写入券包。
+   */
+  private async verifyClaimOutcome(
+    page: DesktopPage,
+    target: ClaimCandidate,
+    entry: ClaimEntry,
+    couponId: string,
+  ): Promise<{ confirmed: boolean; coupon: CouponItem | null; message: string }> {
+    let bodyText = '';
+    try {
+      bodyText = await this.readBodyText(page);
+    } catch {
+      bodyText = '';
+    }
+    const buttonText = await this.readElementText(page, target.selector).catch(() => '');
+    const cardText = target.cardSelector
+      ? await this.readElementText(page, target.cardSelector).catch(() => '')
+      : '';
+    const scopedText = `${buttonText}\n${cardText}`;
+    const parsedLive = cardText
+      ? (parseCouponCardsFromText([cardText], entry, this.now()).find((item) => item.id === couponId) ?? null)
+      : null;
+    // 状态从 pending_claim 变成 available 也算成功信号（比文案更硬）。
+    const statusChanged = parsedLive?.status === 'available';
+    const successSignal =
+      CLAIM_SUCCESS_PATTERN.test(scopedText) ||
+      CLAIM_SUCCESS_TOAST_PATTERN.test(bodyText) ||
+      statusChanged;
+
+    const failure = CLAIM_FAILURE_PATTERN.exec(`${scopedText}\n${bodyText}`)?.[0] ?? null;
+    if (failure && !successSignal) {
+      return {
+        confirmed: false,
+        coupon: null,
+        message: `页面提示「${failure}」，本次领券未确认成功，已按失败处理`,
+      };
+    }
+    if (!successSignal) {
+      return {
+        confirmed: false,
+        coupon: null,
+        message: '点击后未检测到成功信号（未出现「已领取 / 去使用 / 领取成功」），已按失败处理',
+      };
+    }
+
+    const base =
+      parsedLive ??
+      parseCouponCardsFromText([target.cardText], entry, this.now()).find((item) => item.id === couponId) ??
+      null;
+    const coupon: CouponItem | null = base
+      ? {
+          ...base,
+          status: 'available',
+          claimedAt: this.now().toISOString(),
+          requiresVerify: false,
+        }
+      : null;
+    return { confirmed: true, coupon, message: '已领取免费优惠券' };
   }
 
   private buildClaimResult(
@@ -1219,93 +1640,99 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   }
 
   async readCouponWallet(): Promise<AdapterResult<UserCouponWallet>> {
-    try {
-      const { browser, page } = await this.ensureBrowser();
-      await page.goto(COUPON_WALLET_URL, { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
-      await this.assertNoVerification(page);
+    return this.runExclusive(async () => {
+      try {
+        this.assertLockAlive();
+        const { browser, page } = await this.ensureBrowser();
+        await page.goto(COUPON_WALLET_URL, { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        await this.assertNoVerification(page);
 
-      const cookies = await this.readCookies(browser);
-      if (!this.hasLoginCookie(cookies)) throw new NotLoggedInError();
-      const bodyText = await this.readBodyText(page);
-      if (LOGIN_REQUIRED_PATTERN.test(bodyText)) throw new NotLoggedInError();
+        const cookies = await this.readCookies(browser);
+        if (!this.hasLoginCookie(cookies)) throw new NotLoggedInError();
+        const bodyText = await this.readBodyText(page);
+        if (LOGIN_REQUIRED_PATTERN.test(bodyText)) throw new NotLoggedInError();
 
-      const raw = await this.readCouponCards(page);
-      await this.assertNoVerification(page);
-      const parsed = parseCouponCardsFromText(raw, 'coupon_center', this.now());
-      if (parsed.length === 0 && raw.length === 0 && !COUPON_PAGE_HINT_PATTERN.test(bodyText)) {
-        throw new PageShapeChangedError('券包页未识别到券卡片');
+        const raw = await this.readCouponCards(page);
+        await this.assertNoVerification(page);
+        const parsed = parseCouponCardsFromText(raw, 'coupon_center', this.now());
+        if (parsed.length === 0 && raw.length === 0 && !COUPON_PAGE_HINT_PATTERN.test(bodyText)) {
+          throw new PageShapeChangedError('券包页未识别到券卡片');
+        }
+
+        const now = this.now();
+        const seen = new Set<string>();
+        const items: CouponItem[] = [];
+        for (const item of parsed) {
+          if (item.status !== 'available') continue;
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          items.push(item);
+        }
+        const countsByType = Object.fromEntries(COUPON_TYPES.map((type) => [type, 0])) as Record<
+          CouponType,
+          number
+        >;
+        for (const item of items) countsByType[item.type] += 1;
+        const soon = now.getTime() + 24 * 3_600_000;
+        const expiringSoonIds = items
+          .filter((item) => {
+            const expiresAt = Date.parse(item.validTo);
+            return Number.isFinite(expiresAt) && expiresAt >= now.getTime() && expiresAt <= soon;
+          })
+          .map((item) => item.id);
+        const accountLabel =
+          this.accountLabelFromCookies(cookies) ?? this.machine.snapshot.accountLabel ?? 'pdd***xx';
+        return {
+          ok: true,
+          value: {
+            accountLabel,
+            updatedAt: now.toISOString(),
+            items,
+            countsByType,
+            expiringSoonIds,
+          },
+        };
+      } catch (error) {
+        return this.toErrorResult(error);
       }
-
-      const now = this.now();
-      const seen = new Set<string>();
-      const items: CouponItem[] = [];
-      for (const item of parsed) {
-        if (item.status !== 'available') continue;
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        items.push(item);
-      }
-      const countsByType = Object.fromEntries(COUPON_TYPES.map((type) => [type, 0])) as Record<
-        CouponType,
-        number
-      >;
-      for (const item of items) countsByType[item.type] += 1;
-      const soon = now.getTime() + 24 * 3_600_000;
-      const expiringSoonIds = items
-        .filter((item) => {
-          const expiresAt = Date.parse(item.validTo);
-          return Number.isFinite(expiresAt) && expiresAt >= now.getTime() && expiresAt <= soon;
-        })
-        .map((item) => item.id);
-      const accountLabel =
-        this.accountLabelFromCookies(cookies) ?? this.machine.snapshot.accountLabel ?? 'pdd***xx';
-      return {
-        ok: true,
-        value: {
-          accountLabel,
-          updatedAt: now.toISOString(),
-          items,
-          countsByType,
-          expiringSoonIds,
-        },
-      };
-    } catch (error) {
-      return this.toErrorResult(error);
-    }
+    });
   }
 
   async readActivityPrice(goodsId: string): Promise<AdapterResult<PriceBaseline>> {
-    try {
-      if (!/^[A-Za-z0-9_-]{1,64}$/.test(goodsId)) {
+    return this.runExclusive(async () => {
+      try {
+        this.assertLockAlive();
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(goodsId)) {
+          return {
+            ok: false,
+            error: { code: 'UNSUPPORTED', message: '商品 id 格式不合法', retryable: false },
+          };
+        }
+        const { page } = await this.ensureBrowser();
+        await page.goto(`https://mobile.yangkeduo.com/goods.html?goods_id=${encodeURIComponent(goodsId)}`, {
+          waitUntil: 'domcontentloaded',
+          timeout: this.pageTimeoutMs,
+        });
+        await this.assertNoVerification(page);
+        const raw = await page.evaluate(cardradarReadPriceBaseline);
+        await this.assertNoVerification(page);
+        if (!raw || (raw.listPrice === null && raw.subsidyPrice === null)) {
+          throw new PageShapeChangedError('商品详情页未识别到价格');
+        }
         return {
-          ok: false,
-          error: { code: 'UNSUPPORTED', message: '商品 id 格式不合法', retryable: false },
+          ok: true,
+          value: {
+            listPrice: raw.listPrice,
+            subsidyPrice: raw.subsidyPrice,
+            observedAt: this.now().toISOString(),
+            source: 'pdd_goods_detail',
+            variantKey: raw.variantKey,
+          },
         };
+      } catch (error) {
+        return this.toErrorResult(error);
       }
-      const { page } = await this.ensureBrowser();
-      await page.goto(`https://mobile.yangkeduo.com/goods.html?goods_id=${encodeURIComponent(goodsId)}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: this.pageTimeoutMs,
-      });
-      await this.assertNoVerification(page);
-      const raw = await page.evaluate(cardradarReadPriceBaseline);
-      await this.assertNoVerification(page);
-      if (!raw || (raw.listPrice === null && raw.subsidyPrice === null)) {
-        throw new PageShapeChangedError('商品详情页未识别到价格');
-      }
-      return {
-        ok: true,
-        value: {
-          listPrice: raw.listPrice,
-          subsidyPrice: raw.subsidyPrice,
-          observedAt: this.now().toISOString(),
-          source: 'pdd_goods_detail',
-          variantKey: raw.variantKey,
-        },
-      };
-    } catch (error) {
-      return this.toErrorResult(error);
-    }
+    });
   }
 
   async notify(payload: LocalNotification): Promise<AdapterResult<void>> {
@@ -1315,25 +1742,10 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   }
 
   async dispose(): Promise<void> {
-    const page = this.page;
-    this.page = null;
-    if (page?.close) {
-      try {
-        await page.close();
-      } catch {
-        // 忽略页面关闭失败，继续关闭浏览器与释放锁。
-      }
-    }
-    const browser = this.browser;
-    this.browser = null;
-    if (browser) {
-      try {
-        await browser.close();
-      } catch {
-        // 忽略浏览器关闭失败，继续释放 ProfileLock。
-      }
-    }
-    await this.releaseLock();
+    return this.runExclusive(async () => {
+      await this.closeBrowserResources();
+      await this.releaseLock();
+    });
   }
 }
 

@@ -126,6 +126,33 @@ test('shop coupons and payment discounts are ignored (ADR-4)', () => {
   assert.equal(result.estimatedSavings, 0);
 });
 
+test('scope=shop coupons never enter the estimate even when mislabeled as a platform type (ADR-4)', () => {
+  const result = estimate({
+    wallet: wallet([
+      coupon({
+        id: 'mislabeled-shop',
+        type: 'platform_subsidy',
+        title: '误标成平台券的店铺券',
+        amount: 50,
+        threshold: 0,
+        scope: 'shop',
+        shopId: 'shop-9',
+      }),
+      coupon({ id: 'real-platform', type: 'platform_subsidy', amount: 20, threshold: 200, scope: 'all' }),
+    ]),
+  });
+  assert.equal(result.applied.length, 1, '店铺券一律不计入券后价');
+  assert.equal(result.applied[0]!.couponId, 'real-platform');
+  assert.equal(result.estimatedFinalPrice, 248);
+
+  const onlyShop = estimate({
+    wallet: wallet([coupon({ id: 'shop-only', type: 'promo_general', scope: 'shop', amount: 30, threshold: 0 })]),
+  });
+  assert.equal(onlyShop.applied.length, 0);
+  assert.equal(onlyShop.blockedReason, 'no_eligible_coupon');
+  assert.equal(onlyShop.estimatedFinalPrice, 268);
+});
+
 test('expired, used and future coupons are filtered out', () => {
   const result = estimate({
     wallet: wallet([

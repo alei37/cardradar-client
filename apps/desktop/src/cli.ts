@@ -15,7 +15,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { importPublicSnapshot, type PublicSnapshot } from '@cardradar/local-db';
-import { createDesktopRuntime, normalizeCloudApiBase, writeSyncMeta } from './sidecar.js';
+import { forceKillDesktopBrowsers } from './pdd-browser-adapter.js';
+import {
+  createDesktopRuntime,
+  normalizeCloudApiBase,
+  readSyncMeta,
+  writeSyncMeta,
+} from './sidecar.js';
 
 // Node 22+ 通过 NODE_USE_ENV_PROXY 读取系统 HTTP(S)_PROXY；必须在首次网络请求前设置，
 // 这样 Windows / Linux 都不需要 POSIX 风格的 `VAR=1 command` 前缀。
@@ -136,11 +142,23 @@ async function main(): Promise<void> {
 
   if (args.sync) {
     try {
+      // ETag 优化：上次同步记录的 ETag 与当前云端地址一致时带上 If-None-Match，
+      // 云端返回 304 就跳过本地 SQLite 重导。
+      const syncMeta = readSyncMeta(runtime.syncMetaPath);
+      const ifNoneMatch =
+        syncMeta.lastCloudUrl === runtime.cloudApiBase && syncMeta.snapshotEtag
+          ? syncMeta.snapshotEtag
+          : null;
       const res = await fetch(`${runtime.cloudApiBase}/api/snapshot`, {
-        headers: { accept: 'application/json' },
+        headers: {
+          accept: 'application/json',
+          ...(ifNoneMatch ? { 'if-none-match': ifNoneMatch } : {}),
+        },
         signal: AbortSignal.timeout(30_000),
       });
-      if (!res.ok) {
+      if (res.status === 304 && ifNoneMatch) {
+        console.log('[desktop] 云端快照未变化（HTTP 304），跳过本地 SQLite 重导');
+      } else if (!res.ok) {
         console.warn(`[desktop] 启动同步失败：云端快照请求返回 HTTP ${res.status}`);
       } else {
         let snapshot: PublicSnapshot;
@@ -156,6 +174,7 @@ async function main(): Promise<void> {
           writeSyncMeta(runtime.syncMetaPath, {
             lastCloudUrl: runtime.cloudApiBase,
             snapshotExportedAt: snapshot.exportedAt,
+            snapshotEtag: res.headers.get('etag'),
           });
           console.log(
             `[desktop] 已同步云端快照：games=${imported.games}, obs=${imported.observationsInserted}, eshop=${imported.eshopUpserted}`,
@@ -244,14 +263,33 @@ async function main(): Promise<void> {
   });
 
   let shuttingDown = false;
+  /** 关停兜底：5 秒内没能优雅退出就强杀残留无头浏览器，绝不留孤儿进程。 */
+  const SHUTDOWN_FALLBACK_MS = 5_000;
+  const forceShutdown = (code: number): void => {
+    const killed = forceKillDesktopBrowsers();
+    if (killed > 0) {
+      console.error(`[desktop] 已强制结束 ${killed} 个残留无头浏览器进程`);
+    }
+    process.exit(code);
+  };
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    const fallbackTimer = setTimeout(() => {
+      console.error('[desktop] 关停超时（5s），强制结束残留浏览器进程后退出');
+      forceShutdown(1);
+    }, SHUTDOWN_FALLBACK_MS);
     runtime.stopScheduler();
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    await runtime.close();
+    try {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      await runtime.close();
+    } catch (error) {
+      console.error(`[desktop] 关停过程出错：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      clearTimeout(fallbackTimer);
+    }
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown());

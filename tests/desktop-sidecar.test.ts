@@ -127,6 +127,9 @@ class MemoryPddAdapter implements PddCoreAdapter {
   readonly entryCoupons: Partial<Record<ClaimEntry, CouponItem[]>> = {};
   wallet: UserCouponWallet = memoryWallet('pdd***88', []);
   needVerifyNextClaim = false;
+  walletNeedVerify = false;
+  failNextClaimWithCoupon = false;
+  claimDelayMs = 5;
   maxConcurrentClaims = 0;
   logoutCalls = 0;
   disposed = false;
@@ -174,7 +177,7 @@ class MemoryPddAdapter implements PddCoreAdapter {
     this.activeClaims += 1;
     this.maxConcurrentClaims = Math.max(this.maxConcurrentClaims, this.activeClaims);
     try {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      await new Promise((resolve) => setTimeout(resolve, this.claimDelayMs));
       if (this.needVerifyNextClaim) {
         this.needVerifyNextClaim = false;
         if (this.machine.state === 'SCANNING' || this.machine.state === 'LOGGED_IN') {
@@ -200,6 +203,21 @@ class MemoryPddAdapter implements PddCoreAdapter {
           },
         };
       }
+      if (this.failNextClaimWithCoupon) {
+        // 模拟「点击后未确认成功」：状态是 failed，但恶意/错误的实现仍塞回一张券。
+        this.failNextClaimWithCoupon = false;
+        return {
+          ok: true,
+          value: {
+            taskId: `task:${couponId}`,
+            status: 'failed',
+            coupon: { ...source, status: 'available', claimedAt: finishedAt },
+            message: '点击后未确认成功',
+            durationMs: 5,
+            finishedAt,
+          },
+        };
+      }
       return {
         ok: true,
         value: {
@@ -217,10 +235,22 @@ class MemoryPddAdapter implements PddCoreAdapter {
   }
 
   async readCouponWallet(): Promise<AdapterResult<UserCouponWallet>> {
+    if (this.walletNeedVerify) {
+      return {
+        ok: false,
+        error: { code: 'NEED_VERIFY', message: '需要人工完成拼多多安全验证', retryable: false },
+      };
+    }
     return {
       ok: true,
       value: { ...this.wallet, items: this.wallet.items.map((item) => ({ ...item })) },
     };
+  }
+
+  /** 模拟用户在浏览器里手动完成验证：适配器自己回到 LOGGED_IN。 */
+  recoverInAdapter(): void {
+    if (this.machine.state === 'NEED_VERIFY') this.machine.resolveVerify();
+    if (this.machine.state === 'SCANNING') this.machine.markLoggedIn('pdd***88');
   }
 
   async readActivityPrice(_goodsId: string): Promise<AdapterResult<PriceBaseline>> {
@@ -1891,6 +1921,493 @@ test('desktop sidecar does not create the PDD adapter/profile before a PDD API c
     });
     assert.equal(statusRes.status, 200);
     assert.equal(fs.existsSync(path.join(dir, 'pdd-profile')), false);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop sidecar sets anti-framing headers on local and public responses (P1 security)', async () => {
+  const dir = tmpDir();
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-headers',
+  });
+  const headers = { host: '127.0.0.1:18787', authorization: 'Bearer tok-headers' };
+  try {
+    for (const pathname of ['/api/local/status', '/api/stats', '/api/games']) {
+      const res = await runtime.app.request(`http://127.0.0.1:18787${pathname}`, { headers });
+      assert.equal(res.status, 200, `${pathname} 应可访问`);
+      assert.equal(res.headers.get('x-frame-options'), 'DENY', `${pathname} 必须禁止被 iframe 嵌入`);
+      assert.match(res.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
+    }
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop sync rejects SSRF targets while allowing configured same-origin (P1)', async () => {
+  const dir = tmpDir();
+  const calls: string[] = [];
+  const snapshot = { version: 1, exportedAt: new Date().toISOString(), games: [] };
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push(url);
+    return new Response(JSON.stringify(snapshot), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-ssrf',
+    cloudApiBase: 'http://127.0.0.1:18999',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-ssrf',
+    'content-type': 'application/json',
+  };
+  try {
+    // 空白请求体走已配置的同源地址（本地开发 http 同样放行）。
+    const sameOrigin = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(sameOrigin.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0], 'http://127.0.0.1:18999/api/snapshot');
+
+    for (const target of [
+      'http://127.0.0.1:1234',
+      'http://localhost:9999',
+      'http://169.254.169.254/latest/meta-data',
+      'http://10.0.0.8/snapshot',
+      'http://192.168.1.10',
+      'https://user:pass@evil.example.test/api',
+    ]) {
+      const res = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cloudApiBase: target }),
+      });
+      assert.equal(res.status, 400, `${target} 必须被拒绝（SSRF）`);
+      const body = (await res.json()) as { error: string };
+      assert.equal(body.error, 'UNSAFE_SYNC_TARGET');
+    }
+    // 非 http(s) 协议在归一化阶段就被拒绝（同样是 400）。
+    for (const target of ['file:///etc/passwd', 'javascript:alert(1)']) {
+      const res = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cloudApiBase: target }),
+      });
+      assert.equal(res.status, 400, `${target} 必须被拒绝`);
+      const body = (await res.json()) as { error: string };
+      assert.equal(body.error, 'INVALID_CLOUD_URL');
+    }
+    assert.equal(calls.length, 1, '被拒绝的目标绝不发起真实请求');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop sync sends If-None-Match and short-circuits on 304 without re-importing (P1)', async () => {
+  const dir = tmpDir();
+  const cloudDb = openDb(':memory:');
+  const now = new Date().toISOString();
+  cloudDb
+    .prepare(
+      `INSERT INTO games (id, slug, title_zh, title_original, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run('g-etag', 'etag-game', 'ETag 测试游戏', 'ETag Game', now, now);
+  ingestObservations(cloudDb, [
+    {
+      goodsId: 'etag-goods',
+      gameId: 'g-etag',
+      title: 'ETag 测试游戏 港版',
+      listPrice: 299,
+      finalPrice: 268,
+      subsidy: true,
+      verifiedSubsidy: true,
+      source: 'activity',
+      observedAt: now,
+    },
+  ]);
+  const snapshot = exportPublicSnapshot(cloudDb);
+  cloudDb.close();
+
+  const seenIfNoneMatch: string[] = [];
+  const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const header = new Headers(init?.headers).get('if-none-match');
+    seenIfNoneMatch.push(header ?? '');
+    if (header === '"snapshot-v1"') {
+      return new Response(null, { status: 304 });
+    }
+    return new Response(JSON.stringify(snapshot), {
+      status: 200,
+      headers: { 'content-type': 'application/json', etag: '"snapshot-v1"' },
+    });
+  }) as unknown as typeof fetch;
+
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-etag',
+    cloudApiBase: 'https://cardradar.cc',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-etag',
+    'content-type': 'application/json',
+  };
+  try {
+    const first = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(first.status, 200);
+    const firstJson = (await first.json()) as {
+      notModified: boolean;
+      imported: { observationsInserted: number };
+      meta: { snapshotEtag?: string };
+    };
+    assert.equal(firstJson.notModified, false);
+    assert.equal(firstJson.imported.observationsInserted, 1);
+    assert.equal(firstJson.meta.snapshotEtag, '"snapshot-v1"');
+    assert.equal(seenIfNoneMatch[0], '');
+
+    const statsBefore = (await (
+      await runtime.app.request('http://127.0.0.1:18787/api/stats', { headers })
+    ).json()) as unknown;
+
+    const second = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(second.status, 200);
+    const secondJson = (await second.json()) as {
+      notModified: boolean;
+      imported: unknown;
+      meta: { snapshotEtag?: string };
+    };
+    assert.equal(seenIfNoneMatch[1], '"snapshot-v1"', '第二次同步必须带上 If-None-Match');
+    assert.equal(secondJson.notModified, true);
+    assert.equal(secondJson.imported, null);
+    assert.equal(secondJson.meta.snapshotEtag, '"snapshot-v1"');
+
+    const statsAfter = (await (
+      await runtime.app.request('http://127.0.0.1:18787/api/stats', { headers })
+    ).json()) as unknown;
+    assert.deepEqual(statsAfter, statsBefore, '304 不应触发本地 SQLite 重导');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop corrupted JSON files are backed up as *.corrupt-<ts> and fall back to defaults (P1)', async () => {
+  const dir = tmpDir();
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-corrupt',
+  });
+  const headers = { host: '127.0.0.1:18787', authorization: 'Bearer tok-corrupt' };
+  try {
+    fs.writeFileSync(path.join(dir, 'wallet.json'), '{ "items": [ truncated', 'utf8');
+    const res = await runtime.app.request('http://127.0.0.1:18787/api/local/wallet', { headers });
+    assert.equal(res.status, 200);
+    const wallet = (await res.json()) as { accountLabel: string; items: unknown[] };
+    assert.equal(wallet.items.length, 0);
+    assert.equal(wallet.accountLabel, '本机券包');
+
+    const backups = fs.readdirSync(dir).filter((name) => name.startsWith('wallet.json.corrupt-'));
+    assert.equal(backups.length, 1, '损坏文件必须先备份再回退');
+    assert.equal(fs.existsSync(path.join(dir, 'wallet.json')), false);
+    const backupText = fs.readFileSync(path.join(dir, backups[0] as string), 'utf8');
+    assert.match(backupText, /truncated/);
+
+    // 第二次读取不再产生新备份。
+    await runtime.app.request('http://127.0.0.1:18787/api/local/wallet', { headers });
+    assert.equal(fs.readdirSync(dir).filter((name) => name.startsWith('wallet.json.corrupt-')).length, 1);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop PDD browser operations are mutually exclusive and return 409 on overlap (P0-1)', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  adapter.claimDelayMs = 60;
+  adapter.entryCoupons.coupon_center = [memoryCoupon('overlap-1', 10, { status: 'pending_claim' })];
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-gate',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-gate',
+    'content-type': 'application/json',
+  };
+  const body = JSON.stringify({ entries: ['coupon_center'] });
+  try {
+    const firstRun = runtime.app.request('http://127.0.0.1:18787/api/local/pdd/claim/run', {
+      method: 'POST',
+      headers,
+      body,
+    });
+    // 等第一个请求真正拿到互斥门。
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    for (const pathname of ['/api/local/pdd/claim/run', '/api/local/pdd/wallet/sync', '/api/local/pdd/qr/start']) {
+      const overlap = await runtime.app.request(`http://127.0.0.1:18787${pathname}`, {
+        method: 'POST',
+        headers,
+        body,
+      });
+      assert.equal(overlap.status, 409, `${pathname} 并发冲突必须返回 409`);
+      const payload = (await overlap.json()) as { ok: boolean; error: { message: string } };
+      assert.equal(payload.ok, false);
+      assert.match(payload.error.message, /正在执行/);
+    }
+
+    const firstRes = await firstRun;
+    assert.equal(firstRes.status, 200);
+    const firstJson = (await firstRes.json()) as { ok: boolean; summary: { claimed: number } };
+    assert.equal(firstJson.ok, true);
+    assert.equal(firstJson.summary.claimed, 1);
+
+    // 互斥门在请求结束后必须释放，后续操作恢复正常。
+    const afterRes = await runtime.app.request('http://127.0.0.1:18787/api/local/pdd/wallet/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(afterRes.status, 200);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('daily claim quota survives logout and process restart via claim-history backfill (P0-5)', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  adapter.entryCoupons.coupon_center = [
+    memoryCoupon('quota-1', 10, { status: 'pending_claim' }),
+    memoryCoupon('quota-2', 15, { status: 'pending_claim' }),
+  ];
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-quota',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0, dailyLimit: 30 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-quota',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  type HistoryJson = { remainingQuota: number; dailyLimit: number; halted: boolean };
+  try {
+    const runRes = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(runRes.status, 200);
+    const runJson = (await runRes.json()) as { summary: { claimed: number } };
+    assert.equal(runJson.summary.claimed, 2);
+
+    const beforeLogout = (await (
+      await runtime.app.request(`${baseUrl}/api/local/pdd/claim/history`, { headers })
+    ).json()) as HistoryJson;
+    assert.equal(beforeLogout.remainingQuota, 28);
+
+    const logoutRes = await runtime.app.request(`${baseUrl}/api/local/pdd/logout`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogout = (await (
+      await runtime.app.request(`${baseUrl}/api/local/pdd/claim/history`, { headers })
+    ).json()) as HistoryJson;
+    assert.equal(afterLogout.remainingQuota, 28, 'logout 绝不清零当日已用配额');
+    assert.equal(afterLogout.halted, false);
+
+    await runtime.close();
+
+    // 模拟进程重启：新 runtime 读同一份 claim-history.json 回填今日已用次数。
+    const restarted = createDesktopRuntime({
+      dataDir: dir,
+      dbPath: path.join(dir, 'local.db'),
+      authToken: 'tok-quota-2',
+      pddAdapter: new MemoryPddAdapter(),
+      claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0, dailyLimit: 30 },
+    });
+    try {
+      const restartedHeaders = { host: '127.0.0.1:18787', authorization: 'Bearer tok-quota-2' };
+      const restartedHistory = (await (
+        await restarted.app.request(`${baseUrl}/api/local/pdd/claim/history`, { headers: restartedHeaders })
+      ).json()) as HistoryJson;
+      assert.equal(restartedHistory.remainingQuota, 28, '重启后必须按本地日期聚合回填配额');
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unified halted criteria and adapter-driven verify recovery do not abort the next run (P1)', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  adapter.entryCoupons.coupon_center = [
+    memoryCoupon('halt-1', 20, { status: 'pending_claim' }),
+  ];
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-halt-unified',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-halt-unified',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  type StatusJson = { halted: boolean; sessionState: string };
+  type HistoryJson = { halted: boolean; remainingQuota: number };
+  try {
+    // 先完整走一遍扫码登录，让 sidecar 与适配器两个状态机都到 LOGGED_IN。
+    const startRes = await runtime.app.request(`${baseUrl}/api/local/pdd/qr/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(startRes.status, 200);
+    await runtime.app.request(`${baseUrl}/api/local/pdd/qr/poll`, { headers });
+    const loggedIn = await runtime.app.request(`${baseUrl}/api/local/pdd/qr/poll`, { headers });
+    const loggedInJson = (await loggedIn.json()) as { ok: boolean; session: { state: string } };
+    assert.equal(loggedInJson.session.state, 'LOGGED_IN');
+
+    adapter.needVerifyNextClaim = true;
+    const haltedRun = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    const haltedJson = (await haltedRun.json()) as { halted: boolean; summary: { stoppedBy: string } };
+    assert.equal(haltedJson.halted, true);
+    assert.equal(haltedJson.summary.stoppedBy, 'need_verify');
+
+    // /status 与 /claim/history 的 halted 判据必须一致。
+    const status = (await (
+      await runtime.app.request(`${baseUrl}/api/local/status`, { headers })
+    ).json()) as StatusJson;
+    const history = (await (
+      await runtime.app.request(`${baseUrl}/api/local/pdd/claim/history`, { headers })
+    ).json()) as HistoryJson;
+    assert.equal(status.sessionState, 'NEED_VERIFY');
+    assert.equal(status.halted, true);
+    assert.equal(history.halted, true);
+
+    // 人工在浏览器里完成验证：适配器自己回到 LOGGED_IN，由 poll 同步进来。
+    adapter.recoverInAdapter();
+    const polled = await runtime.app.request(`${baseUrl}/api/local/pdd/qr/poll`, { headers });
+    assert.equal(polled.status, 200);
+    const polledJson = (await polled.json()) as { ok: boolean; session: { state: string } };
+    assert.equal(polledJson.ok, true);
+    assert.equal(polledJson.session.state, 'LOGGED_IN');
+
+    const afterRecovery = (await (
+      await runtime.app.request(`${baseUrl}/api/local/status`, { headers })
+    ).json()) as StatusJson;
+    assert.equal(afterRecovery.halted, false, '会话恢复后必须解除熔断');
+
+    const resumedRun = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(resumedRun.status, 200);
+    const resumedJson = (await resumedRun.json()) as {
+      ok: boolean;
+      halted: boolean;
+      summary: { claimed: number; stoppedBy: string };
+    };
+    assert.equal(resumedJson.ok, true);
+    assert.equal(resumedJson.halted, false);
+    assert.equal(resumedJson.summary.stoppedBy, 'drained', '不允许因旧 stopped 标记立即中止');
+    assert.equal(resumedJson.summary.claimed, 1, '被验证暂停的任务应恢复执行');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unverified claim results never leak into wallet.json (P0-6)', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  adapter.entryCoupons.coupon_center = [
+    memoryCoupon('fake-success', 25, { status: 'pending_claim' }),
+  ];
+  adapter.failNextClaimWithCoupon = true;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-fake',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-fake',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  try {
+    const runRes = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(runRes.status, 200);
+    const runJson = (await runRes.json()) as {
+      ok: boolean;
+      summary: { claimed: number; failed: number; results: Array<{ status: string; coupon: unknown }> };
+      wallet: UserCouponWallet | null;
+    };
+    assert.equal(runJson.summary.claimed, 0);
+    assert.equal(runJson.summary.failed, 1);
+    assert.equal(runJson.summary.results[0]?.status, 'failed');
+    assert.equal((runJson.wallet?.items ?? []).some((item) => item.id === 'fake-success'), false);
+
+    const walletRes = await runtime.app.request(`${baseUrl}/api/local/wallet`, { headers });
+    const wallet = (await walletRes.json()) as UserCouponWallet;
+    assert.equal(wallet.items.some((item) => item.id === 'fake-success'), false);
+    assert.equal(fs.existsSync(path.join(dir, 'wallet.json')), false, '未确认成功时绝不写 wallet.json');
   } finally {
     await runtime.close();
     fs.rmSync(dir, { recursive: true, force: true });
