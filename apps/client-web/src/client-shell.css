@@ -1,34 +1,344 @@
+/* ==========================================================================
+   开源桌面端外壳：原生应用式顶栏 + 任天堂硬件风微光底噪。
+   亮色：陶瓷白 + 品牌红点缀；暗色：石墨黑 + 高对比冷光。
+   吸顶区域只用高不透明度实色，不做毛玻璃模糊。
+   ========================================================================== */
+
 .client-shell {
+  --client-max: 1240px;
+  --client-ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+  /* 微光配色（亮色） */
+  --client-glow-warm: rgba(230, 0, 18, 0.09);
+  --client-glow-ember: rgba(255, 184, 0, 0.09);
+  --client-glow-cool: rgba(0, 148, 255, 0.06);
+  --client-grid-line: rgba(20, 22, 26, 0.028);
+  --client-hairline: color-mix(in srgb, var(--line) 80%, transparent);
+  --client-inset: rgba(255, 255, 255, 0.6);
+  --client-green: #16a34a;
+  --client-green-soft: rgba(22, 163, 74, 0.14);
+  --client-green-line: rgba(22, 163, 74, 0.4);
+
+  position: relative;
+  isolation: isolate;
   min-height: 100vh;
-  background: var(--bg);
+  background-color: var(--bg);
   color: var(--text);
 }
+
+html[data-theme='dark'] .client-shell {
+  --client-glow-warm: rgba(255, 59, 71, 0.16);
+  --client-glow-ember: rgba(251, 191, 36, 0.08);
+  --client-glow-cool: rgba(96, 140, 255, 0.12);
+  --client-grid-line: rgba(255, 255, 255, 0.035);
+  --client-inset: rgba(255, 255, 255, 0.06);
+  --client-green: #4ade80;
+  --client-green-soft: rgba(74, 222, 128, 0.16);
+  --client-green-line: rgba(74, 222, 128, 0.48);
+}
+
+/* 顶部一圈柔光 + 极淡的硬件网格，固定铺满视口，不参与滚动、不吃点击。 */
+.client-shell::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    radial-gradient(920px 420px at 50% -200px, var(--client-glow-warm), transparent 68%),
+    radial-gradient(640px 380px at 94% 0%, var(--client-glow-ember), transparent 70%),
+    radial-gradient(560px 340px at 2% 6%, var(--client-glow-cool), transparent 72%),
+    repeating-linear-gradient(90deg, var(--client-grid-line) 0 1px, transparent 1px 72px),
+    repeating-linear-gradient(0deg, var(--client-grid-line) 0 1px, transparent 1px 72px);
+  background-repeat: no-repeat, no-repeat, no-repeat, repeat, repeat;
+}
+
+.client-shell > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* --------------------------------------------------------------------------
+   顶栏
+   -------------------------------------------------------------------------- */
 
 .client-topbar {
   position: sticky;
   top: 0;
   z-index: 40;
+  background: var(--header-bg, var(--paper));
+  border-bottom: 1px solid var(--client-hairline);
+  box-shadow: 0 14px 30px -30px var(--shadow);
+}
+
+/* 底缘的品牌红→琥珀渐变细线，给外壳一点“接通电源”的硬件感。 */
+.client-topbar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--red) 34%, transparent) 22%,
+    color-mix(in srgb, var(--yellow) 30%, transparent) 55%,
+    transparent 100%
+  );
+}
+
+.client-topbar-inner {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 10px 20px;
-  background: var(--paper);
-  border-bottom: 1px solid var(--bg-soft);
+  gap: 18px;
+  width: 100%;
+  max-width: var(--client-max);
+  min-height: 64px;
+  margin: 0 auto;
+  padding: 0 24px;
 }
+
+.client-topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.client-topbar-brand .brand {
+  gap: 9px;
+}
+
+.client-topbar-brand .brand-mark {
+  width: 36px;
+  height: 36px;
+}
+
+.client-topbar-brand .brand-copy strong {
+  font-size: 17px;
+  letter-spacing: 0.05em;
+}
+
+.client-local-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border: 1px solid var(--client-hairline);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--paper) 62%, var(--bg));
+  box-shadow: inset 0 1px 0 var(--client-inset);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.client-local-dot {
+  position: relative;
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--client-green);
+  box-shadow: 0 0 0 3px var(--client-green-soft);
+}
+
+.client-local-dot::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1px solid var(--client-green-line);
+  animation: client-local-ping 2.8s var(--client-ease) infinite;
+}
+
+/* --------------------------------------------------------------------------
+   右侧导航
+   -------------------------------------------------------------------------- */
 
 .client-topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.client-nav-link,
+.client-theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.18s var(--client-ease),
+    border-color 0.18s var(--client-ease),
+    color 0.18s var(--client-ease),
+    transform 0.18s var(--client-ease);
+}
+
+.client-nav-link svg,
+.client-theme-toggle svg {
+  flex: 0 0 auto;
+  opacity: 0.75;
+  transition: opacity 0.18s var(--client-ease);
+}
+
+.client-nav-link:hover,
+.client-theme-toggle:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border-color: var(--client-hairline);
+}
+
+.client-nav-link:hover svg,
+.client-theme-toggle:hover svg {
+  opacity: 1;
+}
+
+.client-nav-link:active,
+.client-theme-toggle:active {
+  transform: scale(0.97);
+}
+
+.client-nav-link:focus-visible,
+.client-theme-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.client-theme-toggle {
+  border-color: var(--client-hairline);
+  background: color-mix(in srgb, var(--paper) 78%, var(--bg));
+  box-shadow: inset 0 1px 0 var(--client-inset);
+}
+
+.client-theme-toggle:hover {
+  border-color: color-mix(in srgb, var(--red) 30%, var(--client-hairline));
+  background: color-mix(in srgb, var(--red) 8%, var(--paper));
 }
 
 .client-main {
-  padding: 16px 0 48px;
+  padding: 6px 0 36px;
 }
 
+@keyframes client-local-ping {
+  0% {
+    opacity: 0.7;
+    transform: scale(0.9);
+  }
+  70%,
+  100% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .client-local-dot::after {
+    animation: none;
+    opacity: 0.45;
+    transform: none;
+  }
+
+  .client-nav-link,
+  .client-theme-toggle {
+    transition: none;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   窄屏：图标化导航，单行紧凑不溢出
+   -------------------------------------------------------------------------- */
+
 @media (max-width: 640px) {
-  .client-topbar {
-    padding: 8px 12px;
+  .client-topbar-inner {
+    min-height: 56px;
+    gap: 10px;
+    padding: 0 12px;
+  }
+
+  .client-topbar-brand {
+    gap: 8px;
+  }
+
+  .client-topbar-brand .brand-mark {
+    width: 32px;
+    height: 32px;
+    transform: none;
+  }
+
+  .client-topbar-brand .brand-copy strong {
+    font-size: 15px;
+  }
+
+  .client-local-badge {
+    gap: 6px;
+    padding: 3px 8px;
+    font-size: 10.5px;
+    letter-spacing: 0.01em;
+  }
+
+  .client-topbar-actions {
+    gap: 2px;
+  }
+
+  .client-nav-link,
+  .client-theme-toggle {
+    width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 50%;
+  }
+
+  .client-nav-link {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .client-nav-link > span,
+  .client-theme-toggle > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .client-main {
+    padding-bottom: 24px;
+  }
+}
+
+/* 超窄屏：收起品牌字标，只留图形与徽标，保证顶栏仍是单行。 */
+@media (max-width: 480px) {
+  .client-topbar-brand .brand-copy {
+    display: none;
+  }
+
+  .client-local-badge {
+    padding: 3px 7px;
+    font-size: 10px;
   }
 }

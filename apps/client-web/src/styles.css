@@ -8200,7 +8200,7 @@ html[data-theme="dark"] .desktop-promo-card {
 }
 
 .desktop-promo-card .section-heading h2 {
-  max-width: 34ch;
+  max-width: none;
   font-size: clamp(24px, 3vw, 36px);
   line-height: 1.16;
   letter-spacing: -0.04em;
@@ -8208,10 +8208,11 @@ html[data-theme="dark"] .desktop-promo-card {
 }
 
 .desktop-promo-lede {
-  max-width: 78ch;
+  max-width: 60em;
   margin-top: 12px;
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1.75;
+  text-wrap: pretty;
 }
 
 .desktop-promo-grid {
@@ -8240,6 +8241,39 @@ html[data-theme="dark"] .desktop-promo-card {
   background: var(--surface);
 }
 
+/* 首排两张主打卡：只做一点点主次区分，不抢正文可读性。 */
+.desktop-promo-value.is-featured {
+  border-color: color-mix(in srgb, var(--red) 34%, var(--outline));
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--red) 7%, transparent), transparent 70%),
+    color-mix(in srgb, var(--bg-soft) 46%, var(--card));
+  box-shadow: 0 12px 28px -24px color-mix(in srgb, var(--red) 62%, transparent);
+}
+
+.desktop-promo-value.is-featured:hover {
+  border-color: color-mix(in srgb, var(--red) 48%, var(--outline));
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--red) 9%, transparent), transparent 70%),
+    var(--surface);
+}
+
+.desktop-promo-value.is-featured .desktop-promo-value-icon {
+  border-color: color-mix(in srgb, var(--red) 40%, var(--line));
+  background: color-mix(in srgb, var(--red) 13%, var(--card));
+}
+
+html[data-theme="dark"] .desktop-promo-value.is-featured {
+  border-color: color-mix(in srgb, var(--red) 46%, var(--outline));
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--red) 15%, transparent), transparent 72%),
+    color-mix(in srgb, var(--bg-soft) 62%, var(--card));
+  box-shadow: 0 14px 30px -24px rgba(0, 0, 0, 0.72);
+}
+
+html[data-theme="dark"] .desktop-promo-value.is-featured:hover {
+  border-color: color-mix(in srgb, var(--red) 58%, var(--outline));
+}
+
 .desktop-promo-value-icon {
   grid-column: 1;
   grid-row: 1 / span 2;
@@ -8262,13 +8296,37 @@ html[data-theme="dark"] .desktop-promo-value-icon {
 .desktop-promo-value h3 {
   grid-column: 2;
   grid-row: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   margin: 0;
   color: var(--text);
   font-family: var(--display);
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 800;
   line-height: 1.4;
   letter-spacing: -0.01em;
+}
+
+.desktop-promo-badge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--red) 32%, var(--outline));
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--red) 10%, var(--card));
+  color: var(--red);
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.6;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+html[data-theme="dark"] .desktop-promo-badge {
+  border-color: color-mix(in srgb, var(--red) 44%, var(--outline));
+  background: color-mix(in srgb, var(--red) 18%, var(--card));
+  color: color-mix(in srgb, var(--red) 40%, #ffffff);
 }
 
 .desktop-promo-value p {
@@ -8276,8 +8334,9 @@ html[data-theme="dark"] .desktop-promo-value-icon {
   grid-row: 2;
   margin: 4px 0 0;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.7;
+  text-wrap: pretty;
 }
 
 .desktop-promo-value code {
@@ -8310,7 +8369,7 @@ html[data-theme="dark"] .desktop-promo-value-icon {
   border-radius: var(--radius-pill);
   background: color-mix(in srgb, var(--red) 7%, var(--card));
   color: var(--text);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 800;
   line-height: 1.35;
 }

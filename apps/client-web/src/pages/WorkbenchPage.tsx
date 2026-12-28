@@ -1,23 +1,35 @@
+import './workbench.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowUpRight,
   Bell,
   BellRing,
   Boxes,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   Copy,
+  Database,
   Download,
   HardDrive,
-  Heart,
   Lock,
   Plus,
+  QrCode,
+  Radar,
   RefreshCw,
   Save,
+  ScanLine,
   ShieldCheck,
+  Target,
   Ticket,
   Trash2,
   Upload,
+  Wallet,
+  Zap,
 } from 'lucide-react';
 import { Link } from '../router-link';
 import {
@@ -294,7 +306,8 @@ interface CouponFormState {
 }
 
 const TOKEN_STORAGE_KEY = 'cardradar_desktop_token';
-const TAB_ORDER: WorkbenchTab[] = ['cabinet', 'sentinel', 'wallet'];
+/** 默认落在领券券包：桌面端打开第一件事就是扫码领券、看能省多少。 */
+const TAB_ORDER: WorkbenchTab[] = ['wallet', 'sentinel', 'cabinet'];
 const CARD_TYPE_OPTIONS: CardType[] = ['ns1', 'ns2_full', 'ns2_hybrid', 'key_card'];
 const STATUS_OPTIONS: CollectionStatus[] = ['playing', 'backlog', 'beaten', 'sold'];
 const COLLECTION_STATUS_LABELS: Record<CollectionStatus, string> = {
@@ -338,6 +351,71 @@ const WEBHOOK_FORMAT_OPTIONS: Array<{ value: AlertWebhookFormat; label: string }
   { value: 'feishu', label: '飞书机器人' },
   { value: 'dingtalk', label: '钉钉机器人' },
 ];
+
+/** 领券入口的一句人话说明，只用于界面提示，不参与任何请求参数。 */
+const CLAIM_ENTRY_HINTS: Record<ClaimEntry, string> = {
+  brand_subsidy_activity: '品牌补贴与平台券',
+  coupon_center: '商品无门槛券',
+  checkin_page: '每日小额签到券',
+};
+
+type CouponPresetKind = Parameters<typeof presetCoupon>[0];
+
+/** 券包头部的一键预设，顺序按常用程度排。 */
+const COUPON_PRESETS: Array<{ kind: CouponPresetKind; label: string }> = [
+  { kind: 'v3-300-50', label: 'V3 满300-50' },
+  { kind: 'points-200-30', label: '满200-30' },
+  { kind: 'points-100-15', label: '满100-15' },
+  { kind: 'subsidy-85', label: '8.5折' },
+  { kind: 'subsidy-90', label: '9折' },
+  { kind: 'checkin-5', label: '签到¥5' },
+];
+
+/** 券是不是现在真能用：未过期且状态还是可用。 */
+function isUsableCoupon(item: LocalCouponItem): boolean {
+  return item.status === 'available' && Date.parse(item.validTo) >= Date.now();
+}
+
+/** 券包排序：能用的排最前，其次按越快过期越靠前，最后按标题稳定排序。 */
+function sortWalletItems(items: LocalCouponItem[]): LocalCouponItem[] {
+  return [...items].sort((a, b) => {
+    const usableDelta = Number(isUsableCoupon(b)) - Number(isUsableCoupon(a));
+    if (usableDelta !== 0) return usableDelta;
+    const aExpiry = Date.parse(a.validTo);
+    const bExpiry = Date.parse(b.validTo);
+    if (Number.isFinite(aExpiry) && Number.isFinite(bExpiry) && aExpiry !== bExpiry) {
+      return aExpiry - bExpiry;
+    }
+    return a.title.localeCompare(b.title, 'zh-CN');
+  });
+}
+
+/** 票券正面的大字号面额。 */
+function couponFaceValue(item: LocalCouponItem): string {
+  if (item.discountKind === 'percent') {
+    const rate = Math.round((100 - (item.percent ?? 0)) * 10) / 100;
+    return Number.isInteger(rate) ? `${rate}折` : `${rate.toFixed(1)}折`;
+  }
+  return `¥${item.amount ?? 0}`;
+}
+
+/** 票券面额下的小字门槛。 */
+function couponThresholdLabel(item: LocalCouponItem): string {
+  if (item.discountKind === 'percent') {
+    return item.maxDiscount ? `封顶减 ¥${item.maxDiscount}` : '无门槛折扣';
+  }
+  return item.threshold > 0 ? `满 ¥${item.threshold}` : '无门槛';
+}
+
+/**
+ * 心愿单当前价与目标价的差额：正数表示已经比目标价还低。
+ * 优先用登录后的到手价，其次当日最好价，最后公开百亿补贴价。
+ */
+function wishPriceGap(row: LocalWishlistRow): number | null {
+  const price = row.personalizedPrice ?? row.currentBest ?? row.publicFinalPrice;
+  if (price == null || !Number.isFinite(price)) return null;
+  return Math.round((row.targetPrice - price) * 100) / 100;
+}
 
 function todayIsoDate(): string {
   const now = new Date();
@@ -703,7 +781,7 @@ export function WorkbenchPage() {
   useDocumentTitle('本地工作台 · CardRadar 桌面端');
   const [token, setToken] = useState<string>(() => readBootstrapToken());
   const [tokenInput, setTokenInput] = useState('');
-  const [tab, setTab] = useState<WorkbenchTab>('cabinet');
+  const [tab, setTab] = useState<WorkbenchTab>('wallet');
   const [status, setStatus] = useState<LocalStatus | null>(null);
   const [wallet, setWallet] = useState<LocalWallet | null>(null);
   const [wishlist, setWishlist] = useState<LocalWishlistRow[]>([]);
@@ -1938,7 +2016,7 @@ export function WorkbenchPage() {
     event.preventDefault();
     const index = TAB_ORDER.indexOf(tab);
     const delta = event.key === 'ArrowRight' ? 1 : -1;
-    const next = TAB_ORDER[(index + delta + TAB_ORDER.length) % TAB_ORDER.length] ?? 'cabinet';
+    const next = TAB_ORDER[(index + delta + TAB_ORDER.length) % TAB_ORDER.length] ?? 'wallet';
     setTab(next);
     tabRefs.current[next]?.focus();
   };
@@ -1978,46 +2056,84 @@ export function WorkbenchPage() {
   );
   const showUpdateBanner = Boolean(updateState && (updateAttention || updateDoneVersion));
 
+  const pddSessionState: QrSessionState =
+    qrSession?.state ?? (status?.session.state as QrSessionState | undefined) ?? 'IDLE';
+  const pddAccountLabel = qrSession?.accountLabel ?? status?.session.accountLabel ?? null;
+  const pddLoggedIn = pddSessionState === 'LOGGED_IN';
+  const pddNeedVerify = pddSessionState === 'NEED_VERIFY';
+  // 点了「生成二维码」后 qrSession 会盖掉本机会话状态；账号其实还登着就仍按已登录算，
+  // 免得右侧领券控制台因为一张待扫的码被误判成未登录。
+  const pddHasAccount = pddLoggedIn || status?.session?.state === 'LOGGED_IN';
+  const qrImage = qrSession?.qrImage ?? '';
+  const qrShowImage = qrImage.startsWith('data:image/');
+  const accountInitial = (pddAccountLabel ?? '拼').trim().slice(0, 1) || '拼';
+  const pddTone: 'is-ok' | 'is-warn' | 'is-idle' = pddNeedVerify
+    ? 'is-warn'
+    : pddLoggedIn
+      ? 'is-ok'
+      : 'is-idle';
+  const pddStatusText = pddNeedVerify
+    ? '需安全验证'
+    : pddLoggedIn
+      ? `已登录${pddAccountLabel ? `（${pddAccountLabel}）` : ''}`
+      : '待扫码登录';
+
+  const walletItems = sortWalletItems(wallet?.items ?? []);
+  const usableCouponCount = walletItems.filter(isUsableCoupon).length;
+  const hitsCount = status?.alertHitsCount ?? wishlist.filter((item) => item.hitTarget).length;
+  const ownedCount = summary?.totalOwned ?? status?.collectionCount ?? 0;
+  const quotaLimit = claimDailyLimit && claimDailyLimit > 0 ? claimDailyLimit : 6;
+  const quotaRemaining = claimRemainingQuota ?? quotaLimit;
+  const quotaClaimed = Math.max(0, Math.min(quotaLimit, quotaLimit - quotaRemaining));
+  const quotaPercent = Math.round((quotaClaimed / quotaLimit) * 100);
+  const quotaExhausted = quotaRemaining <= 0;
+  const lastSyncLabel = status?.syncMeta?.lastSyncedAt
+    ? relativeTime(status.syncMeta.lastSyncedAt)
+    : '尚未同步';
+  const addPresetCoupon = (kind: CouponPresetKind) =>
+    void saveWalletItems([...(wallet?.items ?? []), presetCoupon(kind)]);
+
   if (!localHost) {
     return (
       <div className="workbench-page">
-        <div className="workbench-cloud-notice">
+        <div className="workbench-cloud-notice wb-landing">
           <span className="section-kicker">
             <HardDrive size={14} /> 开源桌面端
           </span>
           <h1>本地工作台</h1>
           <p>
-            拼多多登录信息、个人券包和本地价格库都<strong>只留在你自己的电脑上</strong>，所以本地工作台只在
-            Windows / Linux 开源桌面端里运行（<code>127.0.0.1</code>）。公开网页不保存任何账号数据。
+            扫码自动领免费券、盯心愿单降价、记收藏账本，这些都在你自己电脑上跑：拼多多登录信息、个人券包和本地价格库
+            <strong>只留在本机</strong>，本地服务只监听 <code>127.0.0.1</code>。公开网页不保存任何账号数据。
           </p>
           <div className="workbench-pillars">
             <div>
               <strong>
-                <Boxes size={16} /> 卡带收藏、回血和 3D 展台
+                <Ticket size={16} /> 拼多多扫码自动领免费券
               </strong>
               <p>
-                记下购入价、渠道和版本，随时看二手能回多少、玩下来花多少，还能生成一张卡带战报图。
+                调用本机浏览器无头扫码登录，串行低频自动领百亿补贴与公开免费券，同步个人券包算清「我的到手参考价」；
+                不下单、不支付、不动积分，遇到验证立刻停手。
               </p>
             </div>
             <div>
               <strong>
-                <BellRing size={16} /> 降价提醒和消息推送
+                <BellRing size={16} /> 心愿单降价提醒和消息推送
               </strong>
               <p>
-                心愿单到了目标价，会弹浏览器通知，也能推到 Bark、飞书、钉钉或自己的推送地址。
+                设好目标价，后台定时盯着报价变化；跌破目标价立刻弹桌面通知，也能推到 Bark、飞书、钉钉或自定义推送地址。
               </p>
             </div>
             <div>
               <strong>
-                <ShieldCheck size={16} /> 自己的券包和三个底线
+                <Boxes size={16} /> 3D 卡带收藏柜、回血账本与本地库
               </strong>
               <p>
-                拿自己的百亿消费券、签到券算算「我的到手参考价」。不付款、不下单，登录信息只留本机，遇到验证就停。
+                记下购入价、渠道和版本，随时算二手回血和通关净花费、生成卡带战报图，报价数据长期留在自己电脑里。
               </p>
             </div>
           </div>
           <pre className="workbench-cmd">pnpm desktop -- --sync --open</pre>
-          <div className="hero-actions">
+          <div className="wb-landing-actions">
             <button
               type="button"
               className="button button-primary"
@@ -2053,7 +2169,10 @@ export function WorkbenchPage() {
   if (!token) {
     return (
       <div className="workbench-page">
-        <div className="workbench-cloud-notice">
+        <div className="workbench-cloud-notice wb-landing wb-unlock">
+          <span className="wb-unlock-icon" aria-hidden="true">
+            <Lock size={24} />
+          </span>
           <span className="section-kicker">
             <Lock size={14} /> 本机解锁
           </span>
@@ -2099,74 +2218,38 @@ export function WorkbenchPage() {
     );
   }
 
-  const pddSessionState: QrSessionState =
-    qrSession?.state ?? (status?.session.state as QrSessionState | undefined) ?? 'IDLE';
-  const pddAccountLabel = qrSession?.accountLabel ?? status?.session.accountLabel ?? null;
-  const pddLoggedIn = pddSessionState === 'LOGGED_IN';
-  const pddNeedVerify = pddSessionState === 'NEED_VERIFY';
-  const qrImage = qrSession?.qrImage ?? '';
-  const qrShowImage = qrImage.startsWith('data:image/');
-
   return (
     <div className="workbench-page">
-      <header className="workbench-header">
-        <div>
-          <span className="section-kicker">
-            <HardDrive size={14} /> 本地工作台 · 仅限本机
-          </span>
-          <h1>我的卡带收藏和查价工具</h1>
-          <p>
-            数据文件：<code>{status?.dbPath ?? '~/.cardradar/cardradar.db'}</code> · 收藏 / 心愿单 /
-            券包只存在 <code>{status?.dataDir ?? '~/.cardradar'}</code> · 只在本机{' '}
-            <code>127.0.0.1</code> 上运行 · 本机备份只有收藏 / 心愿单 / 券包，不含解锁码或登录信息
+      <header className="wb-hero-bar">
+        <div className="wb-hero-main">
+          <div className="wb-hero-badges">
+            <span className="wb-conn">
+              <i aria-hidden="true" />
+              本机 127.0.0.1 运行中
+            </span>
+            {updateState && (
+              <span
+                className={cx('wb-version-chip', updateAttention && 'has-update')}
+                title="当前客户端版本"
+              >
+                {formatVersion(updateState.currentVersion)}
+              </span>
+            )}
+          </div>
+          <h1 className="wb-hero-title">CardRadar 桌面工作台</h1>
+          <p className="wb-hero-sub">
+            <span className={cx('wb-hero-state', pddTone)}>{pddStatusText}</span>
+            <span className="wb-dot-sep" aria-hidden="true">
+              ·
+            </span>
+            <span>报价{lastSyncLabel}</span>
+            <span className="wb-dot-sep" aria-hidden="true">
+              ·
+            </span>
+            <span>登录信息与券包只留本机</span>
           </p>
         </div>
-        <div className="wb-btn-row">
-          {updateState && (
-            <span
-              className={cx('wb-version-chip', updateAttention && 'has-update')}
-              title="当前客户端版本"
-            >
-              {formatVersion(updateState.currentVersion)}
-            </span>
-          )}
-          <button
-            type="button"
-            className="button button-ghost"
-            disabled={updateChecking}
-            onClick={() => void handleCheckUpdate()}
-          >
-            <RefreshCw size={16} className={cx(updateChecking && 'spin')} />
-            {updateChecking ? '正在检查…' : '检查更新'}
-          </button>
-          <input
-            ref={backupInputRef}
-            type="file"
-            accept="application/json,.json"
-            className="wb-sr-only"
-            aria-label="选择本机备份文件"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              event.target.value = '';
-              if (file) void handleImportBackupFile(file);
-            }}
-          />
-          <button
-            type="button"
-            className="button button-ghost"
-            disabled={backupBusy !== null}
-            onClick={() => backupInputRef.current?.click()}
-          >
-            <Upload size={16} /> {backupBusy === 'import' ? '正在导入…' : '导入备份'}
-          </button>
-          <button
-            type="button"
-            className="button button-ghost"
-            disabled={backupBusy !== null}
-            onClick={() => void handleExportBackup()}
-          >
-            <Download size={16} /> {backupBusy === 'export' ? '正在导出…' : '导出备份'}
-          </button>
+        <div className="wb-hero-actions">
           <button
             type="button"
             className="button button-primary"
@@ -2176,6 +2259,45 @@ export function WorkbenchPage() {
             <RefreshCw size={16} className={cx(syncing && 'spin')} />
             {syncing ? '正在同步最新报价…' : '同步最新报价'}
           </button>
+          <div className="wb-hero-actions-row">
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="wb-sr-only"
+              aria-label="选择本机备份文件"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void handleImportBackupFile(file);
+              }}
+            />
+            <button
+              type="button"
+              className="button button-ghost"
+              disabled={updateChecking}
+              onClick={() => void handleCheckUpdate()}
+            >
+              <RefreshCw size={16} className={cx(updateChecking && 'spin')} />
+              {updateChecking ? '正在检查…' : '检查更新'}
+            </button>
+            <button
+              type="button"
+              className="button button-ghost"
+              disabled={backupBusy !== null}
+              onClick={() => backupInputRef.current?.click()}
+            >
+              <Upload size={16} /> {backupBusy === 'import' ? '正在导入…' : '导入备份'}
+            </button>
+            <button
+              type="button"
+              className="button button-ghost"
+              disabled={backupBusy !== null}
+              onClick={() => void handleExportBackup()}
+            >
+              <Download size={16} /> {backupBusy === 'export' ? '正在导出…' : '导出备份'}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -2368,12 +2490,12 @@ export function WorkbenchPage() {
 
       {notice && (
         <div className="workbench-banner is-ok" role="status">
-          {notice}
+          <CheckCircle2 size={15} /> {notice}
         </div>
       )}
       {error && (
         <div className="workbench-banner is-err" role="alert">
-          {error}
+          <AlertTriangle size={15} /> {error}
         </div>
       )}
       {needVerify && (
@@ -2382,58 +2504,96 @@ export function WorkbenchPage() {
         </div>
       )}
 
-      <section className="workbench-stats-grid" aria-label="本地工作台概览">
-        <div className="wb-stat-card">
-          <span>收录卡带</span>
-          <strong>{statusLoading ? '—' : (status?.stats.games ?? 0)}</strong>
-        </div>
-        <div className="wb-stat-card">
-          <span>在售报价</span>
-          <strong>{statusLoading ? '—' : (status?.stats.listings ?? 0)}</strong>
-        </div>
-        <div className="wb-stat-card">
-          <span>可用券</span>
-          <strong>{statusLoading ? '—' : (status?.walletCount ?? 0)}</strong>
-        </div>
-        <div className="wb-stat-card">
-          <span>收藏柜在手</span>
-          <strong>{statusLoading ? '—' : (summary?.totalOwned ?? status?.collectionCount ?? 0)}</strong>
-        </div>
-        <div className="wb-stat-card">
-          <span>心愿单命中</span>
-          <strong>
-            {statusLoading ? '—' : (status?.alertHitsCount ?? wishlist.filter((item) => item.hitTarget).length)}
+      <section className="wb-overview-grid" aria-label="工作台状态概览">
+        <button
+          type="button"
+          className={cx('wb-meter', pddTone === 'is-warn' && 'is-warn')}
+          onClick={() => setTab('wallet')}
+        >
+          <span className="wb-meter-top">
+            <span className="wb-meter-label">
+              <Ticket size={15} /> 拼多多领券
+            </span>
+            <i
+              className={cx(
+                'wb-meter-dot',
+                pddTone === 'is-ok' && 'is-ok',
+                pddTone === 'is-warn' && 'is-warn',
+              )}
+              aria-hidden="true"
+            />
+          </span>
+          <strong className="wb-meter-value">{statusLoading ? '正在读取…' : pddStatusText}</strong>
+          <span className="wb-meter-sub">
+            {statusLoading ? '本机状态读取中' : `今日剩余 ${quotaRemaining} / ${quotaLimit} 次`}
+          </span>
+          <ChevronRight size={15} className="wb-meter-go" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          className={cx('wb-meter', hitsCount > 0 && 'is-hit')}
+          onClick={() => setTab('sentinel')}
+        >
+          <span className="wb-meter-top">
+            <span className="wb-meter-label">
+              <Target size={15} /> 心愿单命中
+            </span>
+            {hitsCount > 0 ? <span className="wb-meter-flag">有降价</span> : null}
+          </span>
+          <strong className="wb-meter-value">
+            {statusLoading ? '正在读取…' : `${hitsCount} 款`}
           </strong>
-        </div>
-        <div className="wb-stat-card">
-          <span>上次同步报价</span>
-          <strong>
-            {statusLoading
-              ? '—'
-              : status?.syncMeta.lastSyncedAt
-                ? relativeTime(status.syncMeta.lastSyncedAt)
-                : '尚未同步'}
+          <span className="wb-meter-sub">共监控 {wishlist.length} 款卡带</span>
+          <ChevronRight size={15} className="wb-meter-go" aria-hidden="true" />
+        </button>
+
+        <button type="button" className="wb-meter" onClick={() => setTab('wallet')}>
+          <span className="wb-meter-top">
+            <span className="wb-meter-label">
+              <Wallet size={15} /> 我的可用券
+            </span>
+          </span>
+          <strong className="wb-meter-value">
+            {statusLoading ? '正在读取…' : `${usableCouponCount} 张`}
           </strong>
-        </div>
+          <span className="wb-meter-sub">自动参与到手价试算</span>
+          <ChevronRight size={15} className="wb-meter-go" aria-hidden="true" />
+        </button>
+
+        <button type="button" className="wb-meter" onClick={() => setTab('cabinet')}>
+          <span className="wb-meter-top">
+            <span className="wb-meter-label">
+              <Database size={15} /> 本地价格库
+            </span>
+          </span>
+          <strong className="wb-meter-value">
+            {statusLoading ? '正在读取…' : `${status?.stats.games ?? 0} 款卡带`}
+          </strong>
+          <span className="wb-meter-sub">
+            {status?.stats.observations ?? 0} 条报价 · 收藏 {ownedCount} 张
+          </span>
+          <ChevronRight size={15} className="wb-meter-go" aria-hidden="true" />
+        </button>
       </section>
 
       <div className="wb-tabs" role="tablist" aria-label="本地工作台功能">
         <button
           type="button"
-          id="wb-tab-cabinet"
+          id="wb-tab-wallet"
           ref={(node) => {
-            tabRefs.current.cabinet = node;
+            tabRefs.current.wallet = node;
           }}
           role="tab"
-          aria-selected={tab === 'cabinet'}
-          aria-controls="wb-panel-cabinet"
-          tabIndex={tab === 'cabinet' ? 0 : -1}
-          className={cx('wb-tab', tab === 'cabinet' && 'is-active')}
-          onClick={() => setTab('cabinet')}
+          aria-selected={tab === 'wallet'}
+          aria-controls="wb-panel-wallet"
+          tabIndex={tab === 'wallet' ? 0 : -1}
+          className={cx('wb-tab', tab === 'wallet' && 'is-active')}
+          onClick={() => setTab('wallet')}
           onKeyDown={handleTabKeyDown}
         >
-          <Boxes size={16} /> 卡带收藏与回血
-          <span className="wb-tab-count">{statusLoading ? '—' : (summary?.totalOwned ?? 0)}</span>
+          <Ticket size={16} /> 自动领券与券包
+          <span className="wb-tab-count">{statusLoading ? '—' : usableCouponCount}</span>
         </button>
         <button
           type="button"
@@ -2449,27 +2609,914 @@ export function WorkbenchPage() {
           onClick={() => setTab('sentinel')}
           onKeyDown={handleTabKeyDown}
         >
-          <BellRing size={16} /> 降价提醒
-          <span className="wb-tab-count">{statusLoading ? '—' : wishlist.length}</span>
+          <BellRing size={16} /> 心愿单降价提醒
+          <span className={cx('wb-tab-count', hitsCount > 0 && 'is-alert')}>
+            {statusLoading ? '—' : wishlist.length}
+          </span>
         </button>
         <button
           type="button"
-          id="wb-tab-wallet"
+          id="wb-tab-cabinet"
           ref={(node) => {
-            tabRefs.current.wallet = node;
+            tabRefs.current.cabinet = node;
           }}
           role="tab"
-          aria-selected={tab === 'wallet'}
-          aria-controls="wb-panel-wallet"
-          tabIndex={tab === 'wallet' ? 0 : -1}
-          className={cx('wb-tab', tab === 'wallet' && 'is-active')}
-          onClick={() => setTab('wallet')}
+          aria-selected={tab === 'cabinet'}
+          aria-controls="wb-panel-cabinet"
+          tabIndex={tab === 'cabinet' ? 0 : -1}
+          className={cx('wb-tab', tab === 'cabinet' && 'is-active')}
+          onClick={() => setTab('cabinet')}
           onKeyDown={handleTabKeyDown}
         >
-          <Ticket size={16} /> 券包算价
-          <span className="wb-tab-count">{statusLoading ? '—' : (wallet?.items.length ?? 0)}</span>
+          <Boxes size={16} /> 卡带收藏与回血
+          <span className="wb-tab-count">{statusLoading ? '—' : ownedCount}</span>
         </button>
       </div>
+
+      {tab === 'wallet' && (
+        <div
+          className="wb-tabpanel"
+          id="wb-panel-wallet"
+          role="tabpanel"
+          aria-labelledby="wb-tab-wallet"
+        >
+          <div className="wb-pdd-console">
+            <section className="wb-card wb-account-card">
+              <div className="wb-card-head">
+                <h2>
+                  <Lock size={17} /> 拼多多账号与扫码
+                </h2>
+                <span className={cx('wb-chip', pddTone)}>{pddStatusText}</span>
+              </div>
+
+              {pddNeedVerify ? (
+                <div className="wb-verify-block" role="alert">
+                  <AlertTriangle size={18} />
+                  <div>
+                    <strong>拼多多弹出安全验证，已自动停手。</strong>
+                    <p>请先在拼多多里手动完成验证，再回来点下面的按钮继续。</p>
+                  </div>
+                </div>
+              ) : null}
+
+              {pddNeedVerify ? (
+                <div className="wb-btn-row">
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    disabled={qrBusy}
+                    onClick={() => void handleResumeVerify()}
+                  >
+                    {qrBusy ? '正在恢复…' : '我已验证，继续'}
+                  </button>
+                </div>
+              ) : pddLoggedIn ? (
+                <>
+                  <div className="wb-account-row">
+                    <span className="wb-avatar" aria-hidden="true">
+                      {accountInitial}
+                    </span>
+                    <div className="wb-account-id">
+                      <span className="wb-live">
+                        <i aria-hidden="true" /> 已连接本机浏览器
+                      </span>
+                      <strong>{pddAccountLabel ?? '本机账号'}</strong>
+                    </div>
+                  </div>
+                  <div className="wb-account-actions">
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      disabled={pddSyncBusy}
+                      onClick={() => void handleSyncPddWallet()}
+                    >
+                      <RefreshCw size={16} className={cx(pddSyncBusy && 'spin')} />
+                      {pddSyncBusy ? '正在同步券包…' : '同步我的券包'}
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-ghost"
+                      disabled={qrBusy}
+                      onClick={() => void handleLogoutPdd()}
+                    >
+                      退出登录
+                    </button>
+                  </div>
+                  <p className="wb-note">
+                    点「同步我的券包」会把拼多多里现在能用的券拉到本机；右侧领券后也会自动回写，下面的到手参考价会跟着重新算。
+                  </p>
+                </>
+              ) : pddSessionState === 'QR_READY' || pddSessionState === 'SCANNING' ? (
+                <div className="wb-qr-block">
+                  <div className="wb-qr-stage">
+                    <span className="wb-qr-corner tl" aria-hidden="true" />
+                    <span className="wb-qr-corner tr" aria-hidden="true" />
+                    <span className="wb-qr-corner bl" aria-hidden="true" />
+                    <span className="wb-qr-corner br" aria-hidden="true" />
+                    {qrShowImage ? (
+                      <img src={qrImage} alt="拼多多登录二维码" />
+                    ) : (
+                      <span className="wb-qr-missing">二维码还没出来，点下面刷新再试一次。</span>
+                    )}
+                  </div>
+                  <span className="wb-qr-count">
+                    <Clock size={13} /> 还有{' '}
+                    <QrCountdown
+                      expiresAt={qrSession?.expiresAt ?? ''}
+                      active={pddSessionState === 'QR_READY' || pddSessionState === 'SCANNING'}
+                    />{' '}
+                    秒过期
+                  </span>
+                  <strong className="wb-qr-title">
+                    {pddSessionState === 'SCANNING'
+                      ? '已经扫到了，请在手机上点确认登录'
+                      : '打开拼多多 App 扫一扫'}
+                  </strong>
+                  {qrSession?.message ? <p className="wb-note">{qrSession.message}</p> : null}
+                  <div className="wb-btn-row">
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      disabled={qrBusy}
+                      onClick={() => void handleStartQr()}
+                    >
+                      <RefreshCw size={16} className={cx(qrBusy && 'spin')} />
+                      {qrBusy ? '正在刷新…' : '刷新二维码'}
+                    </button>
+                  </div>
+                  <p className="wb-note">扫码只在你这台电脑上完成，登录态不会上传到任何服务器。</p>
+                </div>
+              ) : (
+                <div className="wb-login-empty">
+                  <span className="wb-login-icon" aria-hidden="true">
+                    <QrCode size={26} />
+                  </span>
+                  <strong>
+                    {pddSessionState === 'EXPIRED' ? '二维码过期了' : '还没登录拼多多'}
+                  </strong>
+                  <p>
+                    {pddSessionState === 'EXPIRED'
+                      ? '重新生成一个二维码再扫就行，登录后能直接去领免费券。'
+                      : '扫码登录后，能一键去领免费券，也能把账号里现成的券同步进来算到手价。'}
+                  </p>
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    disabled={qrBusy}
+                    onClick={() => void handleStartQr()}
+                  >
+                    <ScanLine size={16} />
+                    {qrBusy
+                      ? '正在生成…'
+                      : pddSessionState === 'EXPIRED'
+                        ? '重新生成拼多多登录二维码'
+                        : '生成拼多多登录二维码'}
+                  </button>
+                  <small>登录信息只保存在本机 ~/.cardradar，退出登录就会清掉。</small>
+                </div>
+              )}
+
+              {qrError ? (
+                <p className="wb-inline-error" role="alert">
+                  {qrError}
+                </p>
+              ) : null}
+            </section>
+
+            <section className="wb-card wb-claim-console">
+              <div className="wb-card-head">
+                <h2>
+                  <Zap size={17} /> 低频自动领免费券
+                </h2>
+                <span className="wb-chip">每步随机停顿</span>
+              </div>
+
+              <div className={cx('wb-quota', quotaExhausted && 'is-full')}>
+                <div className="wb-quota-head">
+                  <span>今日领券配额</span>
+                  <b>
+                    {claimRemainingQuota == null
+                      ? '按本机记录'
+                      : `已领 ${quotaClaimed} / ${quotaLimit}`}
+                  </b>
+                </div>
+                <div
+                  className="wb-quota-track"
+                  role="progressbar"
+                  aria-label="今日领券配额"
+                  aria-valuemin={0}
+                  aria-valuemax={quotaLimit}
+                  aria-valuenow={quotaClaimed}
+                >
+                  <i style={{ width: `${quotaPercent}%` }} />
+                </div>
+                <div className="wb-quota-foot">
+                  <span>今天还剩 {quotaRemaining} 次</span>
+                  {claimRunning ? <span className="wb-quota-live">还有一轮在跑</span> : null}
+                </div>
+              </div>
+
+              <div className="wb-claim-entries" role="group" aria-label="选择要去的领券入口">
+                {CLAIM_ENTRY_OPTIONS.map((option) => {
+                  const on = claimEntries.includes(option.value);
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={cx('wb-entry', on && 'is-on')}
+                      aria-pressed={on}
+                      onClick={() =>
+                        setClaimEntries((prev) =>
+                          on
+                            ? prev.filter((entry) => entry !== option.value)
+                            : [...prev, option.value],
+                        )
+                      }
+                    >
+                      <span className="wb-entry-check" aria-hidden="true">
+                        {on ? <Check size={13} /> : null}
+                      </span>
+                      <span className="wb-entry-text">
+                        <strong>{option.label}</strong>
+                        <small>{CLAIM_ENTRY_HINTS[option.value]}</small>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="wb-claim-rule">
+                只点免费领券按钮：不兑换积分、不下单支付、每步随机间隔几秒，遇到验证立刻停手。
+              </p>
+
+              {claimHalted ? (
+                <p className="wb-claim-warn">拼多多那边还在验证，先去验证完再继续。</p>
+              ) : null}
+              {claimError ? (
+                <p className="wb-inline-error" role="alert">
+                  {claimError}
+                </p>
+              ) : null}
+
+              <div className="wb-claim-run">
+                <button
+                  type="button"
+                  className="button button-primary wb-claim-run-btn"
+                  disabled={
+                    claimBusy ||
+                    claimHalted ||
+                    claimEntries.length === 0 ||
+                    claimRemainingQuota === 0 ||
+                    !pddHasAccount
+                  }
+                  onClick={() => void handleRunClaim()}
+                >
+                  <Zap size={16} /> {claimBusy ? '正在领券…' : '一键开始领免费券'}
+                </button>
+                <span className="wb-claim-progress" aria-live="polite">
+                  {claimBusy
+                    ? claimMessage || '正在按顺序去领券，每步会隔几秒，先别关页面……'
+                    : claimMessage}
+                </span>
+              </div>
+
+              {!pddHasAccount ? (
+                <p className="wb-preview-note">
+                  先在左侧扫码登录，登录后这里就能一键领券；下面的入口可以先选好，登录后直接开领。
+                </p>
+              ) : null}
+
+              <div className="wb-timeline-block">
+                <div className="wb-block-head">
+                  <h3>
+                    <Clock size={15} /> 今日领券记录
+                  </h3>
+                  <span className="wb-head-note">
+                    {claimRemainingQuota != null
+                      ? `今天还剩 ${claimRemainingQuota} 次`
+                      : '今天还没开始领'}
+                    {claimRunning ? ' · 还有一轮在跑' : ''}
+                  </span>
+                </div>
+                {claimHistory.length > 0 ? (
+                  <ol className="wb-timeline">
+                    {claimHistory.map((item, index) => (
+                      <li key={`${item.taskId}-${item.finishedAt}-${index}`}>
+                        <span className={cx('wb-claim-status', `is-${item.status}`)}>
+                          {CLAIM_RESULT_LABELS[item.status] ?? '有结果了'}
+                        </span>
+                        <div>
+                          <strong>{item.coupon?.title ?? item.message}</strong>
+                          <small>
+                            {item.coupon ? `${item.message} · ` : ''}
+                            {formatClock(item.finishedAt)}
+                          </small>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="wb-empty">
+                    今天还没领过。点上面的「一键开始领免费券」试试，有结果会按时间记在这里。
+                  </p>
+                )}
+              </div>
+            </section>
+          </div>
+
+          <div className="workbench-grid">
+            <section className="wb-card wb-wallet-card">
+              <div className="wb-card-head">
+                <h2>
+                  <Wallet size={17} /> 我的券包
+                  <span className="wb-count">
+                    {usableCouponCount}/{wallet?.items.length ?? 0}
+                  </span>
+                </h2>
+                <span className="wb-head-note">只存本机，不上传</span>
+              </div>
+
+              <div className="wb-preset-row" aria-label="快捷添加常用券">
+                {COUPON_PRESETS.map((preset) => (
+                  <button
+                    key={preset.kind}
+                    type="button"
+                    className="wb-preset-chip"
+                    onClick={() => addPresetCoupon(preset.kind)}
+                  >
+                    <Plus size={12} /> {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              {walletItems.length > 0 ? (
+                <ul className="wb-ticket-list">
+                  {walletItems.map((item) => {
+                    const expired =
+                      item.status === 'available' && Date.parse(item.validTo) < Date.now();
+                    const stateLabel =
+                      item.status !== 'available'
+                        ? COUPON_STATUS_LABELS[item.status]
+                        : expired
+                          ? '已过期'
+                          : '可用';
+                    const off = stateLabel !== '可用';
+                    return (
+                      <li
+                        key={item.id}
+                        className={cx(
+                          'wb-ticket',
+                          item.type !== 'platform_subsidy' && 'is-amber',
+                          off && 'is-expired',
+                        )}
+                      >
+                        <div className="wb-ticket-stub">
+                          <strong>{couponFaceValue(item)}</strong>
+                          <small>{couponThresholdLabel(item)}</small>
+                        </div>
+                        <div className="wb-ticket-tear" aria-hidden="true" />
+                        <div className="wb-ticket-body">
+                          <div className="wb-ticket-title">
+                            <strong>{item.title}</strong>
+                            <span className={cx('wb-ticket-state', off ? 'is-off' : 'is-on')}>
+                              {stateLabel}
+                            </span>
+                          </div>
+                          <div className="wb-ticket-meta">
+                            <span>{item.stackable ? '可叠加' : '不可叠加'}</span>
+                            <span>有效期至 {item.validTo.slice(0, 10)}</span>
+                            {item.requiresVerify ? <span>需验证后用</span> : null}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="wb-ticket-del"
+                          aria-label={`删除券「${item.title}」`}
+                          title="删除这张券"
+                          onClick={() =>
+                            void saveWalletItems(
+                              (wallet?.items ?? []).filter((coupon) => coupon.id !== item.id),
+                            )
+                          }
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="wb-empty">
+                  券包还是空的。把拼多多里能用的券同步进来，或点上面的快捷按钮加一张，就能算自己的到手参考价。
+                </p>
+              )}
+
+              <details className="wb-manual-drawer">
+                <summary>
+                  <Plus size={15} /> 手动录入一张自定义券
+                  <ChevronDown size={15} className="wb-drawer-arrow" aria-hidden="true" />
+                </summary>
+                <form
+                  className="wb-manual-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleAddCustomCoupon();
+                  }}
+                >
+                  <div className="wb-form-grid">
+                    <label className="wb-field wb-form-wide">
+                      <span>券标题</span>
+                      <input
+                        value={couponForm.title}
+                        maxLength={120}
+                        onChange={(event) =>
+                          setCouponForm((prev) => ({ ...prev, title: event.target.value }))
+                        }
+                        placeholder="如：百亿补贴满300减50"
+                      />
+                    </label>
+                    <label className="wb-field">
+                      <span>券类型</span>
+                      <select
+                        value={couponForm.discountKind}
+                        onChange={(event) =>
+                          setCouponForm((prev) => ({
+                            ...prev,
+                            discountKind: event.target.value as CouponFormState['discountKind'],
+                          }))
+                        }
+                      >
+                        <option value="fixed_amount">满减</option>
+                        <option value="percent">折扣</option>
+                      </select>
+                    </label>
+                    <label className="wb-field">
+                      <span>使用门槛（元）</span>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min={0}
+                        max={10000}
+                        step="0.01"
+                        value={couponForm.threshold}
+                        onChange={(event) =>
+                          setCouponForm((prev) => ({ ...prev, threshold: event.target.value }))
+                        }
+                      />
+                    </label>
+                    <label className="wb-field">
+                      <span>
+                        {couponForm.discountKind === 'percent'
+                          ? '折扣率（85 = 85折）'
+                          : '优惠金额（元）'}
+                      </span>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min={0}
+                        max={couponForm.discountKind === 'percent' ? 100 : 10000}
+                        step="0.01"
+                        value={couponForm.discount}
+                        onChange={(event) =>
+                          setCouponForm((prev) => ({ ...prev, discount: event.target.value }))
+                        }
+                        placeholder={couponForm.discountKind === 'percent' ? '如 85' : '如 50'}
+                      />
+                    </label>
+                    <label className="wb-field">
+                      <span>有效期至（选填）</span>
+                      <input
+                        type="date"
+                        value={couponForm.expiryDate}
+                        onChange={(event) =>
+                          setCouponForm((prev) => ({ ...prev, expiryDate: event.target.value }))
+                        }
+                      />
+                    </label>
+                    <label className="wb-check wb-form-wide">
+                      <input
+                        type="checkbox"
+                        checked={couponForm.stackable}
+                        onChange={(event) =>
+                          setCouponForm((prev) => ({ ...prev, stackable: event.target.checked }))
+                        }
+                      />
+                      <span>
+                        <strong>可与其他券叠加</strong>
+                        <small>不勾选就当作不能和同类券一起用。</small>
+                      </span>
+                    </label>
+                  </div>
+                  <div className="wb-btn-row">
+                    <button type="submit" className="button button-primary">
+                      <Plus size={15} /> 加到券包
+                    </button>
+                  </div>
+                </form>
+              </details>
+            </section>
+
+            <section className="wb-card wb-estimate-card">
+              <div className="wb-card-head">
+                <h2>
+                  <CheckCircle2 size={17} /> 试算我的到手参考价
+                </h2>
+                <Link to="/coupon-guide" className="wb-inline-link">
+                  领券指南 <ArrowUpRight size={13} />
+                </Link>
+              </div>
+              <label className="wb-select-row">
+                <span>选择卡带</span>
+                <select value={selectedSlug} onChange={(e) => setSelectedSlug(e.target.value)}>
+                  {sortedGames.map((game) => (
+                    <option key={game.slug} value={game.slug}>
+                      {game.titleZh}{' '}
+                      {game.price?.finalPrice != null
+                        ? `(公开 ¥${game.price.finalPrice})`
+                        : '(暂无报价)'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {estimate ? (
+                <div className="wb-estimate-hero">
+                  <div className="wb-estimate-line">
+                    <span>公开百亿补贴价</span>
+                    <strong>
+                      {formatYuan(
+                        estimate.publicSummary?.subsidyVerified
+                          ? estimate.publicSummary.finalPrice
+                          : null,
+                      )}
+                    </strong>
+                  </div>
+                  <div className="wb-estimate-main">
+                    <span>叠券参考到手价</span>
+                    <strong className="wb-estimate-price">
+                      {formatYuan(estimate.estimate.estimatedFinalPrice)}
+                    </strong>
+                    {estimate.estimate.estimatedSavings > 0 && (
+                      <span className="wb-save-badge">
+                        省 {formatYuan(estimate.estimate.estimatedSavings)}
+                      </span>
+                    )}
+                  </div>
+                  {estimate.estimate.applied.length > 0 ? (
+                    <ul className="wb-applied">
+                      {estimate.estimate.applied.map((applied) => (
+                        <li key={applied.couponId}>
+                          <span>{applied.reason}</span>
+                          <b>-¥{applied.discount}</b>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="wb-empty">
+                      {estimate.estimate.blockedReason === 'no_baseline_price'
+                        ? '本地还没有这张卡带的百亿补贴价，点右上角「同步最新报价」。'
+                        : estimate.estimate.blockedReason === 'wallet_not_synced'
+                          ? '先在左边把券加进券包，这里就能算叠券后的到手价。'
+                          : estimate.estimate.blockedReason === 'session_need_verify'
+                            ? '拼多多弹出安全验证，自动查价和提醒先停了。去桌面端手动完成验证后再试。'
+                            : '券包里还没有能用的平台券。'}
+                    </p>
+                  )}
+                  <small className="wb-disclaimer">{estimate.estimate.disclaimer}</small>
+                </div>
+              ) : (
+                <p className="wb-empty">正在按你本机的券包试算…</p>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+
+      {tab === 'sentinel' && (
+        <div
+          className="wb-tabpanel"
+          id="wb-panel-sentinel"
+          role="tabpanel"
+          aria-labelledby="wb-tab-sentinel"
+        >
+          <section className="wb-card">
+            <div className="wb-card-head">
+              <h2>
+                <Radar size={17} /> 心愿单降价提醒
+              </h2>
+              <div className="wb-btn-row">
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={checkingAlerts}
+                  onClick={() => void runAlertCheck()}
+                >
+                  <RefreshCw size={15} className={cx(checkingAlerts && 'spin')} />
+                  {checkingAlerts ? '正在查价…' : '现在查一次'}
+                </button>
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  disabled={checkingAlerts}
+                  onClick={() => void runAlertCheck({ force: true })}
+                >
+                  <BellRing size={15} /> 重新推一次提醒
+                </button>
+              </div>
+            </div>
+
+            <p className="wb-scheduler">
+              <span>
+                自动查价：
+                <b>
+                  {status?.scheduler.enabled
+                    ? `每 ${Math.max(1, Math.round(status.scheduler.intervalMs / 60_000))} 分钟一次`
+                    : '没开后台定时'}
+                </b>
+              </span>
+              <span>
+                上次检查：
+                <b>
+                  {status?.scheduler.lastCheckedAt
+                    ? relativeTime(status.scheduler.lastCheckedAt)
+                    : '尚未检查'}
+                </b>
+              </span>
+              <span>
+                上次推送：
+                <b>
+                  {status?.lastDelivery
+                    ? `${status.lastDelivery.ok ? '成功' : '失败'}（${relativeTime(status.lastDelivery.at)}）`
+                    : '还没有'}
+                </b>
+              </span>
+              {status?.scheduler.lastError ? (
+                <span>最近错误：{status.scheduler.lastError}</span>
+              ) : null}
+              {status?.lastDelivery?.error ? <span>推送错误：{status.lastDelivery.error}</span> : null}
+            </p>
+
+            <div className="wb-wish-bar">
+              <select
+                aria-label="选择心愿单卡带"
+                value={wishSlug}
+                onChange={(e) => setWishSlug(e.target.value)}
+              >
+                {sortedGames.map((game) => (
+                  <option key={game.slug} value={game.slug}>
+                    {game.titleZh}
+                  </option>
+                ))}
+              </select>
+              <label className="wb-price-field">
+                <span aria-hidden="true">¥</span>
+                <input
+                  type="number"
+                  min="20"
+                  max="2000"
+                  value={wishTarget}
+                  onChange={(e) => setWishTarget(e.target.value)}
+                  aria-label="目标价（元）"
+                  placeholder="目标价"
+                />
+              </label>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => void handleAddWishlist()}
+              >
+                <Plus size={15} /> 加入监控
+              </button>
+            </div>
+
+            {wishlist.length > 0 ? (
+              <ul className="wb-wish-cards">
+                {wishlist.map((row) => {
+                  const gap = wishPriceGap(row);
+                  const halted = row.haltedReason === 'session_need_verify';
+                  return (
+                    <li
+                      key={row.slug}
+                      className={cx(
+                        'wb-wish-item',
+                        row.hitTarget && 'is-hit',
+                        !row.hitTarget && halted && 'is-halted',
+                      )}
+                    >
+                      <div className="wb-wish-name">
+                        <Link to={`/games/${row.slug}`} className="wb-wish-link">
+                          <strong>{row.titleZh}</strong>
+                          <ArrowUpRight size={13} aria-hidden="true" />
+                        </Link>
+                        {row.hitTarget ? (
+                          <span className="wb-wish-badge is-hit">
+                            {gap != null && gap >= 0
+                              ? `已达标 · 低于目标 ${formatYuan(gap)}`
+                              : '已达标'}
+                          </span>
+                        ) : halted ? (
+                          <span className="wb-wish-badge is-halted">验证暂停</span>
+                        ) : (
+                          <span className="wb-wish-badge">
+                            {gap != null
+                              ? `距目标还差 ${formatYuan(Math.abs(gap))}`
+                              : '还没有可用报价'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="wb-wish-ladder">
+                        <div>
+                          <span>目标价</span>
+                          <b>{formatYuan(row.targetPrice)}</b>
+                        </div>
+                        <div>
+                          <span>公开价</span>
+                          <b>{formatYuan(row.publicFinalPrice)}</b>
+                        </div>
+                        <div className="is-accent">
+                          <span>我的到手价</span>
+                          <b>{formatYuan(row.personalizedPrice)}</b>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="wb-wish-del"
+                        aria-label={`移除心愿单「${row.titleZh}」`}
+                        title="移出心愿单"
+                        onClick={() => void handleRemoveWishlist(row.slug)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="wb-empty">心愿单还是空的，选张卡带，填个你能接受的价格。</p>
+            )}
+          </section>
+
+          <section className="wb-card wb-settings-card">
+            <div className="wb-card-head">
+              <h2>
+                <BellRing size={17} /> 提醒与推送
+              </h2>
+              <span className="wb-head-note">设置只保存在本机 ~/.cardradar/alerts.json</span>
+            </div>
+            <form
+              className="wb-settings-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSaveAlertConfig();
+              }}
+            >
+              <div className="wb-settings-grid">
+                <div className="wb-settings-col">
+                  <h3 className="wb-settings-title">
+                    <Bell size={14} /> 桌面通知与检查频率
+                  </h3>
+                  <label className="wb-check">
+                    <input
+                      type="checkbox"
+                      checked={alertDraft?.desktopNotifications ?? false}
+                      onChange={(event) =>
+                        setAlertDraft((prev) =>
+                          prev ? { ...prev, desktopNotifications: event.target.checked } : prev,
+                        )
+                      }
+                    />
+                    <span>
+                      <strong>浏览器桌面通知</strong>
+                      <small>到了目标价就弹浏览器通知，需要先允许通知。</small>
+                    </span>
+                  </label>
+                  <label className="wb-field">
+                    <span>多久查一次（5–1440 分钟）</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={1440}
+                      step={1}
+                      value={alertDraft?.checkIntervalMinutes ?? 30}
+                      onChange={(event) =>
+                        setAlertDraft((prev) =>
+                          prev
+                            ? { ...prev, checkIntervalMinutes: Number(event.target.value) || 5 }
+                            : prev,
+                        )
+                      }
+                    />
+                  </label>
+                  <div className="wb-permission">
+                    <span>
+                      浏览器通知权限：<b>{notificationPermissionLabel}</b>
+                      {notificationPermission === 'denied' && '（需在浏览器站点设置中重新允许）'}
+                    </span>
+                    {notificationPermission !== 'granted' &&
+                      notificationPermission !== 'unsupported' && (
+                        <button
+                          type="button"
+                          className="button button-ghost"
+                          onClick={() => void requestNotificationPermission()}
+                        >
+                          <Bell size={15} /> 授权浏览器通知
+                        </button>
+                      )}
+                  </div>
+                </div>
+
+                <div className="wb-settings-col">
+                  <h3 className="wb-settings-title">
+                    <BellRing size={14} /> 推送地址（Bark / 飞书 / 钉钉）
+                  </h3>
+                  <label className="wb-field">
+                    <span>推送格式</span>
+                    <select
+                      value={alertDraft?.webhookFormat ?? 'generic'}
+                      onChange={(event) =>
+                        setAlertDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                webhookFormat: event.target.value as AlertWebhookFormat,
+                              }
+                            : prev,
+                        )
+                      }
+                    >
+                      {WEBHOOK_FORMAT_OPTIONS.map((item) => (
+                        <option key={item.value} value={item.value}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="wb-field">
+                    <span>推送地址（选填）</span>
+                    <input
+                      type="url"
+                      inputMode="url"
+                      placeholder="https://…（Bark / 飞书 / 钉钉 / 通用格式）"
+                      value={alertDraft?.webhookUrl ?? ''}
+                      onChange={(event) =>
+                        setAlertDraft((prev) =>
+                          prev ? { ...prev, webhookUrl: event.target.value } : prev,
+                        )
+                      }
+                    />
+                  </label>
+                  <div className="wb-btn-row">
+                    <button
+                      type="button"
+                      className="button button-ghost"
+                      disabled={!alertDraft || testingWebhook}
+                      onClick={() => void handleTestWebhook()}
+                    >
+                      <BellRing size={15} /> {testingWebhook ? '正在发送测试…' : '发送测试推送'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <p className="wb-note">
+                本地工作台开着时会按上面的间隔自动查价（切到别的标签页就暂停）。推送只带公开价格和心愿单目标价，不会带上解锁码、登录信息或账号名。也可以随时点「现在查一次」。
+              </p>
+
+              <div className="wb-settings-actions">
+                <button
+                  type="submit"
+                  className="button button-primary"
+                  disabled={!alertDraft || savingAlertConfig}
+                >
+                  <Save size={15} /> {savingAlertConfig ? '正在保存…' : '保存提醒设置'}
+                </button>
+              </div>
+
+              <div className="wb-anon">
+                <label className="wb-check">
+                  <input
+                    type="checkbox"
+                    checked={alertDraft?.anonymousShareOptIn ?? false}
+                    onChange={(event) =>
+                      setAlertDraft((prev) =>
+                        prev ? { ...prev, anonymousShareOptIn: event.target.checked } : prev,
+                      )
+                    }
+                  />
+                  <span>
+                    <strong>匿名分享报价（默认关闭）</strong>
+                    <small>
+                      开启后只上传游戏、价格、来源和时间这些公开信息，不会带上登录信息或账号名。
+                    </small>
+                  </span>
+                </label>
+                <span className="wb-anon-count">
+                  本机已分享 <b>{alertConfig?.anonymousShareCount ?? 0}</b> 条匿名报价
+                </span>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
 
       {tab === 'cabinet' && (
         <div
@@ -2510,7 +3557,7 @@ export function WorkbenchPage() {
               <strong>{statusLoading ? '—' : formatYuan(summary?.totalRealizedReturn)}</strong>
               <em>已售出卡带的实际回款</em>
             </div>
-            <div className="wb-kpi-card">
+            <div className="wb-kpi-card is-accent">
               <span>平均每张净玩成本</span>
               <strong>{statusLoading ? '—' : formatYuan(summary?.avgNetPlayCost)}</strong>
               <em>购入价 − 预估回血 / 实际回款</em>
@@ -2879,7 +3926,9 @@ export function WorkbenchPage() {
                             {entry.status === 'sold' ? '实际回血' : '预估回血'}{' '}
                             <b>
                               {formatYuan(
-                                entry.status === 'sold' ? entry.soldPrice : entry.estimatedResaleValue,
+                                entry.status === 'sold'
+                                  ? entry.soldPrice
+                                  : entry.estimatedResaleValue,
                               )}
                             </b>
                           </span>
@@ -2990,774 +4039,33 @@ export function WorkbenchPage() {
         </div>
       )}
 
-      {tab === 'sentinel' && (
-        <div
-          className="wb-tabpanel"
-          id="wb-panel-sentinel"
-          role="tabpanel"
-          aria-labelledby="wb-tab-sentinel"
-        >
-          <section className="wb-card">
-            <div className="wb-card-head">
-              <h2>
-                <Heart size={18} /> 心愿单降价提醒
-              </h2>
-              <div className="wb-btn-row">
-                <button
-                  type="button"
-                  className="button button-primary"
-                  disabled={checkingAlerts}
-                  onClick={() => void runAlertCheck()}
-                >
-                  <BellRing size={16} className={cx(checkingAlerts && 'spin')} />
-                  {checkingAlerts ? '正在查价…' : '现在查一次'}
-                </button>
-                <button
-                  type="button"
-                  className="button button-ghost"
-                  disabled={checkingAlerts}
-                  onClick={() => void runAlertCheck({ force: true })}
-                >
-                  <BellRing size={16} /> 重新推一次提醒
-                </button>
-              </div>
-            </div>
-            <p className="wb-note">
-              自动查价：
-              {status?.scheduler.enabled
-                ? `已启用，每 ${Math.max(1, Math.round(status.scheduler.intervalMs / 60_000))} 分钟检查一次`
-                : '没开后台定时（本地工作台开着时按上面的间隔查）'}
-              {' · '}上次检查：
-              {status?.scheduler.lastCheckedAt ? relativeTime(status.scheduler.lastCheckedAt) : '尚未检查'}
-              {status?.scheduler.lastError ? ` · 最近错误：${status.scheduler.lastError}` : ''}
-              <br />
-              上次推送：
-              {status?.lastDelivery
-                ? `${status.lastDelivery.ok ? '成功' : '失败'}（${relativeTime(status.lastDelivery.at)}）${
-                    status.lastDelivery.error ? ` · ${status.lastDelivery.error}` : ''
-                  }`
-                : '还没有'}
-            </p>
-            <div className="wb-wish-add">
-              <select
-                aria-label="选择心愿单卡带"
-                value={wishSlug}
-                onChange={(e) => setWishSlug(e.target.value)}
-              >
-                {sortedGames.map((game) => (
-                  <option key={game.slug} value={game.slug}>
-                    {game.titleZh}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="number"
-                min="20"
-                max="2000"
-                value={wishTarget}
-                onChange={(e) => setWishTarget(e.target.value)}
-                aria-label="目标价（元）"
-              />
-              <button type="button" className="button button-primary" onClick={() => void handleAddWishlist()}>
-                加入监控
-              </button>
-            </div>
-            {wishlist.length > 0 ? (
-              <ul className="wb-wish-list">
-                {wishlist.map((row) => (
-                  <li key={row.slug} className={cx(row.hitTarget && 'is-hit')}>
-                    <Link to={`/games/${row.slug}`}>
-                      <strong>{row.titleZh}</strong>
-                    </Link>
-                    <span>目标 ≤ {formatYuan(row.targetPrice)}</span>
-                    <span>公开价 {formatYuan(row.publicFinalPrice)}</span>
-                    <span>我的到手参考价 {formatYuan(row.personalizedPrice)}</span>
-                    {row.hitTarget && <em className="wb-hit-badge">已达目标价</em>}
-                    {row.haltedReason === 'session_need_verify' && (
-                      <em className="wb-hit-badge">验证暂停</em>
-                    )}
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label="移除心愿单"
-                      onClick={() => void handleRemoveWishlist(row.slug)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="wb-empty">心愿单还是空的，选张卡带，填个你能接受的价格。</p>
-            )}
-          </section>
-
-          <section className="wb-card">
-            <div className="wb-card-head">
-              <h2>
-                <BellRing size={18} /> 提醒和分享设置
-              </h2>
-              <span className="wb-head-note">设置只保存在本机 ~/.cardradar/alerts.json</span>
-            </div>
-            <form
-              className="wb-alert-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void handleSaveAlertConfig();
-              }}
-            >
-              <div className="wb-config-grid">
-                <label className="wb-check wb-field-wide">
-                  <input
-                    type="checkbox"
-                    checked={alertDraft?.desktopNotifications ?? false}
-                    onChange={(event) =>
-                      setAlertDraft((prev) =>
-                        prev ? { ...prev, desktopNotifications: event.target.checked } : prev,
-                      )
-                    }
-                  />
-                  <span>
-                    <strong>浏览器桌面通知</strong>
-                    <small>到了目标价就弹浏览器通知，需要先允许通知。</small>
-                  </span>
-                </label>
-                <label className="wb-field">
-                  <span>多久查一次（5–1440 分钟）</span>
-                  <input
-                    type="number"
-                    min={5}
-                    max={1440}
-                    step={1}
-                    value={alertDraft?.checkIntervalMinutes ?? 30}
-                    onChange={(event) =>
-                      setAlertDraft((prev) =>
-                        prev
-                          ? { ...prev, checkIntervalMinutes: Number(event.target.value) || 5 }
-                          : prev,
-                      )
-                    }
-                  />
-                </label>
-                <label className="wb-field">
-                  <span>推送格式</span>
-                  <select
-                    value={alertDraft?.webhookFormat ?? 'generic'}
-                    onChange={(event) =>
-                      setAlertDraft((prev) =>
-                        prev
-                          ? { ...prev, webhookFormat: event.target.value as AlertWebhookFormat }
-                          : prev,
-                      )
-                    }
-                  >
-                    {WEBHOOK_FORMAT_OPTIONS.map((item) => (
-                      <option key={item.value} value={item.value}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="wb-field wb-field-wide">
-                  <span>推送地址（选填）</span>
-                  <input
-                    type="url"
-                    inputMode="url"
-                    placeholder="https://…（Bark / 飞书 / 钉钉 / 通用格式）"
-                    value={alertDraft?.webhookUrl ?? ''}
-                    onChange={(event) =>
-                      setAlertDraft((prev) =>
-                        prev ? { ...prev, webhookUrl: event.target.value } : prev,
-                      )
-                    }
-                  />
-                </label>
-              </div>
-
-              <div className="wb-permission-row">
-                <span>
-                  浏览器通知权限：<b>{notificationPermissionLabel}</b>
-                  {notificationPermission === 'denied' && '（需在浏览器站点设置中重新允许）'}
-                </span>
-                {notificationPermission !== 'granted' && notificationPermission !== 'unsupported' && (
-                  <button
-                    type="button"
-                    className="button button-ghost"
-                    onClick={() => void requestNotificationPermission()}
-                  >
-                    <Bell size={15} /> 授权浏览器通知
-                  </button>
-                )}
-              </div>
-
-              <p className="wb-note">
-                本地工作台开着时会按上面的间隔自动查价（切到别的标签页就暂停）。推送只带公开价格和心愿单目标价，不会带上解锁码、登录信息或账号名。也可以随时点「现在查一次」。
-              </p>
-
-              <div className="wb-btn-row">
-                <button
-                  type="submit"
-                  className="button button-primary"
-                  disabled={!alertDraft || savingAlertConfig}
-                >
-                  <Save size={16} /> {savingAlertConfig ? '正在保存…' : '保存提醒设置'}
-                </button>
-                <button
-                  type="button"
-                  className="button button-ghost"
-                  disabled={!alertDraft || testingWebhook}
-                  onClick={() => void handleTestWebhook()}
-                >
-                  <BellRing size={16} /> {testingWebhook ? '正在发送测试…' : '发送测试推送'}
-                </button>
-              </div>
-
-              <div className="wb-anonymous-box">
-                <label className="wb-check">
-                  <input
-                    type="checkbox"
-                    checked={alertDraft?.anonymousShareOptIn ?? false}
-                    onChange={(event) =>
-                      setAlertDraft((prev) =>
-                        prev ? { ...prev, anonymousShareOptIn: event.target.checked } : prev,
-                      )
-                    }
-                  />
-                  <span>
-                    <strong>匿名分享报价（默认关闭）</strong>
-                    <small>
-                      开启后只上传游戏、价格、来源和时间这些公开信息，不会带上登录信息或账号名。
-                    </small>
-                  </span>
-                </label>
-                <span className="wb-anon-count">
-                  本机已分享 <b>{alertConfig?.anonymousShareCount ?? 0}</b> 条匿名报价
-                </span>
-              </div>
-            </form>
-          </section>
+      <section className="wb-card wb-guardrails" aria-label="本机安全状态">
+        <div className="wb-guardrails-head">
+          <ShieldCheck size={16} /> 账号状态与安全底线
         </div>
-      )}
-
-      {tab === 'wallet' && (
-        <div
-          className="wb-tabpanel"
-          id="wb-panel-wallet"
-          role="tabpanel"
-          aria-labelledby="wb-tab-wallet"
-        >
-          <p className="wb-callout">
-            <Ticket size={16} />
-            <strong>领券提醒：</strong>
-            网页上能领的券可以记进本机券包，随时算算能省多少；App 专属的大额券还是要去手机拼多多领。
-            <Link to="/coupon-guide" className="text-link">
-              查看领券指南
-            </Link>
-          </p>
-          <section className="wb-card wb-pdd-panel">
-            <div className="wb-card-head">
-              <h2>
-                <Lock size={18} /> 拼多多扫码登录与免费领券
-              </h2>
-              <span className="wb-head-note">登录和领券都只在本机跑</span>
-            </div>
-
-            {pddNeedVerify ? (
-              <div className="wb-pdd-verify" role="alert">
-                <AlertTriangle size={20} />
-                <div>
-                  <strong>拼多多弹出安全验证，已自动停手。</strong>
-                  <p>请先在拼多多里完成验证，再点下方恢复。</p>
-                </div>
-              </div>
-            ) : null}
-
-            {pddNeedVerify ? (
-              <div className="wb-btn-row">
-                <button
-                  type="button"
-                  className="button button-primary"
-                  disabled={qrBusy}
-                  onClick={() => void handleResumeVerify()}
-                >
-                  {qrBusy ? '正在恢复…' : '我已验证，继续'}
-                </button>
-              </div>
-            ) : pddLoggedIn ? (
-              <>
-                <div className="wb-pdd-account">
-                  <div>
-                    <span className="wb-pdd-account-label">已登录</span>
-                    <strong>{pddAccountLabel ?? '本机账号'}</strong>
-                  </div>
-                  <div className="wb-btn-row">
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      disabled={pddSyncBusy}
-                      onClick={() => void handleSyncPddWallet()}
-                    >
-                      <RefreshCw size={16} className={cx(pddSyncBusy && 'spin')} />
-                      {pddSyncBusy ? '正在同步券包…' : '同步我的券包'}
-                    </button>
-                    <button
-                      type="button"
-                      className="button button-ghost"
-                      disabled={qrBusy}
-                      onClick={() => void handleLogoutPdd()}
-                    >
-                      退出登录
-                    </button>
-                  </div>
-                </div>
-                <p className="wb-pdd-note">
-                  点「同步我的券包」会把拼多多里现在能用的券拉到本机，下面的到手参考价会跟着重新算。
-                </p>
-
-                <div className="wb-claim-panel">
-                  <div className="wb-card-head">
-                    <h3>低频自动领免费券</h3>
-                    <span className="wb-head-note">
-                      {claimRemainingQuota != null && claimDailyLimit != null
-                        ? `今天还能领 ${claimRemainingQuota} / ${claimDailyLimit} 次`
-                        : '一天不会领太多次'}
-                    </span>
-                  </div>
-                  <div className="wb-claim-entries" role="group" aria-label="选择要去的领券入口">
-                    {CLAIM_ENTRY_OPTIONS.map((option) => (
-                      <label key={option.value} className="wb-check">
-                        <input
-                          type="checkbox"
-                          checked={claimEntries.includes(option.value)}
-                          onChange={(event) =>
-                            setClaimEntries((prev) =>
-                              event.target.checked
-                                ? [...prev, option.value]
-                                : prev.filter((entry) => entry !== option.value),
-                            )
-                          }
-                        />
-                        <span>{option.label}</span>
-                      </label>
-                    ))}
-                  </div>
-                  <p className="wb-claim-hint">
-                    只点免费领券按钮，不碰积分兑换和下单支付，每步随机间隔几秒，遇到验证就停手。
-                  </p>
-                  {claimHalted ? (
-                    <p className="wb-claim-warn">拼多多那边还在验证，先去验证完再继续。</p>
-                  ) : null}
-                  {claimError ? (
-                    <p className="wb-claim-error" role="alert">
-                      {claimError}
-                    </p>
-                  ) : null}
-                  <div className="wb-btn-row">
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      disabled={
-                        claimBusy ||
-                        claimHalted ||
-                        claimEntries.length === 0 ||
-                        claimRemainingQuota === 0
-                      }
-                      onClick={() => void handleRunClaim()}
-                    >
-                      {claimBusy ? '正在领券…' : '开始领免费券'}
-                    </button>
-                    <span className="wb-claim-progress" aria-live="polite">
-                      {claimBusy
-                        ? claimMessage || '正在按顺序去领券，每步会隔几秒，先别关页面……'
-                        : claimMessage}
-                    </span>
-                  </div>
-
-                  <div className="wb-claim-history">
-                    <div className="wb-card-head">
-                      <h4>今日领券记录</h4>
-                      <span className="wb-head-note">
-                        {claimRemainingQuota != null
-                          ? `今天还剩 ${claimRemainingQuota} 次`
-                          : '今天还没开始领'}
-                        {claimRunning ? ' · 还有一轮在跑' : ''}
-                      </span>
-                    </div>
-                    {claimHistory.length > 0 ? (
-                      <ul className="wb-claim-log">
-                        {claimHistory.map((item, index) => (
-                          <li key={`${item.taskId}-${item.finishedAt}-${index}`}>
-                            <span className={cx('wb-claim-status', `is-${item.status}`)}>
-                              {CLAIM_RESULT_LABELS[item.status] ?? '有结果了'}
-                            </span>
-                            <div>
-                              <strong>{item.coupon?.title ?? item.message}</strong>
-                              <small>
-                                {item.coupon ? `${item.message} · ` : ''}
-                                {formatClock(item.finishedAt)}
-                              </small>
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <p className="wb-empty">
-                        今天还没领过。点上面的「开始领免费券」试试，有结果会记在这里。
-                      </p>
-                    )}
-                  </div>
-                </div>
-              </>
-            ) : pddSessionState === 'QR_READY' || pddSessionState === 'SCANNING' ? (
-              <>
-                <div className="wb-qr-card">
-                  <div className="wb-qr-frame">
-                    {qrShowImage ? (
-                      <img src={qrImage} alt="拼多多登录二维码" />
-                    ) : (
-                      <span>二维码还没出来，点下面刷新再试一次。</span>
-                    )}
-                  </div>
-                  <div className="wb-qr-side">
-                    <strong>
-                      {pddSessionState === 'SCANNING'
-                        ? '已经扫到了，请在手机上点确认登录'
-                        : '打开拼多多 App 扫一扫'}
-                    </strong>
-                    <p>
-                      二维码还有{' '}
-                      <QrCountdown
-                        expiresAt={qrSession?.expiresAt ?? ''}
-                        active={pddSessionState === 'QR_READY' || pddSessionState === 'SCANNING'}
-                      />{' '}
-                      秒过期。
-                    </p>
-                    {qrSession?.message ? <p className="wb-head-note">{qrSession.message}</p> : null}
-                    <div className="wb-btn-row">
-                      <button
-                        type="button"
-                        className="button button-secondary"
-                        disabled={qrBusy}
-                        onClick={() => void handleStartQr()}
-                      >
-                        <RefreshCw size={16} className={cx(qrBusy && 'spin')} />
-                        {qrBusy ? '正在刷新…' : '刷新二维码'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <>
-                <p className="wb-pdd-note">
-                  {pddSessionState === 'EXPIRED'
-                    ? '二维码过期了，重新生成一个再扫。'
-                    : '还没登录拼多多。扫码登录后，可以把账号里现在能用的券同步进来，也能一键去领免费券。'}
-                </p>
-                <div className="wb-btn-row">
-                  <button
-                    type="button"
-                    className="button button-primary"
-                    disabled={qrBusy}
-                    onClick={() => void handleStartQr()}
-                  >
-                    {qrBusy
-                      ? '正在生成…'
-                      : pddSessionState === 'EXPIRED'
-                        ? '重新生成登录二维码'
-                        : '生成登录二维码'}
-                  </button>
-                </div>
-              </>
-            )}
-
-            {qrError ? (
-              <p className="wb-claim-error" role="alert">
-                {qrError}
-              </p>
-            ) : null}
-          </section>
-          <div className="workbench-grid">
-            <section className="wb-card">
-              <div className="wb-card-head">
-                <h2>
-                  <Ticket size={18} /> 我的券包（只存本机）
-                </h2>
-                <div className="wb-preset-row">
-                  <button
-                    type="button"
-                    className="filter-pill"
-                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('v3-300-50')])}
-                  >
-                    <Plus size={12} /> V3 满300-50
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-pill"
-                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('points-200-30')])}
-                  >
-                    <Plus size={12} /> 满200-30
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-pill"
-                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('points-100-15')])}
-                  >
-                    <Plus size={12} /> 满100-15
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-pill"
-                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('subsidy-85')])}
-                  >
-                    <Plus size={12} /> 8.5折券
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-pill"
-                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('subsidy-90')])}
-                  >
-                    <Plus size={12} /> 9折券
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-pill"
-                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('checkin-5')])}
-                  >
-                    <Plus size={12} /> 签到¥5
-                  </button>
-                </div>
-              </div>
-
-              <form
-                className="wb-alert-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void handleAddCustomCoupon();
-                }}
-              >
-                <div className="wb-card-head">
-                  <h3>自己加一张券</h3>
-                  <span className="wb-head-note">手动填写，只存进本机券包</span>
-                </div>
-                <div className="wb-config-grid">
-                  <label className="wb-field wb-field-wide">
-                    <span>券标题</span>
-                    <input
-                      value={couponForm.title}
-                      maxLength={120}
-                      onChange={(event) =>
-                        setCouponForm((prev) => ({ ...prev, title: event.target.value }))
-                      }
-                      placeholder="如：百亿补贴满300减50"
-                    />
-                  </label>
-                  <label className="wb-field">
-                    <span>券类型</span>
-                    <select
-                      value={couponForm.discountKind}
-                      onChange={(event) =>
-                        setCouponForm((prev) => ({
-                          ...prev,
-                          discountKind: event.target.value as CouponFormState['discountKind'],
-                        }))
-                      }
-                    >
-                      <option value="fixed_amount">满减</option>
-                      <option value="percent">折扣</option>
-                    </select>
-                  </label>
-                  <label className="wb-field">
-                    <span>使用门槛（元）</span>
-                    <input
-                      type="number"
-                      inputMode="decimal"
-                      min={0}
-                      max={10000}
-                      step="0.01"
-                      value={couponForm.threshold}
-                      onChange={(event) =>
-                        setCouponForm((prev) => ({ ...prev, threshold: event.target.value }))
-                      }
-                    />
-                  </label>
-                  <label className="wb-field">
-                    <span>{couponForm.discountKind === 'percent' ? '折扣率（85 = 85折）' : '优惠金额（元）'}</span>
-                    <input
-                      type="number"
-                      inputMode="decimal"
-                      min={0}
-                      max={couponForm.discountKind === 'percent' ? 100 : 10000}
-                      step="0.01"
-                      value={couponForm.discount}
-                      onChange={(event) =>
-                        setCouponForm((prev) => ({ ...prev, discount: event.target.value }))
-                      }
-                      placeholder={couponForm.discountKind === 'percent' ? '如 85' : '如 50'}
-                    />
-                  </label>
-                  <label className="wb-field">
-                    <span>有效期至（选填）</span>
-                    <input
-                      type="date"
-                      value={couponForm.expiryDate}
-                      onChange={(event) =>
-                        setCouponForm((prev) => ({ ...prev, expiryDate: event.target.value }))
-                      }
-                    />
-                  </label>
-                  <label className="wb-check wb-field-wide">
-                    <input
-                      type="checkbox"
-                      checked={couponForm.stackable}
-                      onChange={(event) =>
-                        setCouponForm((prev) => ({ ...prev, stackable: event.target.checked }))
-                      }
-                    />
-                    <span>
-                      <strong>可与其他券叠加</strong>
-                      <small>不勾选就当作不能和同类券一起用。</small>
-                    </span>
-                  </label>
-                </div>
-                <div className="wb-btn-row">
-                  <button type="submit" className="button button-primary">
-                    <Plus size={16} /> 加到券包
-                  </button>
-                </div>
-              </form>
-
-              {wallet && wallet.items.length > 0 ? (
-                <ul className="wb-coupon-list">
-                  {wallet.items.map((item) => {
-                    const expired =
-                      item.status === 'expired' ||
-                      (item.status === 'available' && Date.parse(item.validTo) < Date.now());
-                    return (
-                      <li key={item.id}>
-                        <div>
-                          <strong>
-                            {item.title}{' '}
-                            <span className={cx('wb-badge', expired && 'is-keycard')}>
-                              {expired ? '已过期' : COUPON_STATUS_LABELS[item.status]}
-                            </span>
-                          </strong>
-                          <small>
-                            {item.discountKind === 'percent'
-                              ? `满 ¥${item.threshold} 可用 · 减 ${item.percent ?? 0}%（封顶 ¥${item.maxDiscount ?? '无'}）`
-                              : `满 ¥${item.threshold} 减 ¥${item.amount ?? 0}`}{' '}
-                            · {item.stackable ? '可叠加' : '互斥'} · 有效期至 {item.validTo.slice(0, 10)}
-                          </small>
-                        </div>
-                        <button
-                          type="button"
-                          className="icon-button"
-                          aria-label="删除优惠券"
-                          onClick={() => void saveWalletItems(wallet.items.filter((c) => c.id !== item.id))}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : (
-                <p className="wb-empty">
-                  券包还是空的。把拼多多账号里能用的券加进来，就能算自己的到手参考价。
-                </p>
-              )}
-            </section>
-
-            <section className="wb-card">
-              <div className="wb-card-head">
-                <h2>
-                  <CheckCircle2 size={18} /> 算算我的到手参考价
-                </h2>
-              </div>
-              <label className="wb-select-row">
-                <span>选择卡带</span>
-                <select value={selectedSlug} onChange={(e) => setSelectedSlug(e.target.value)}>
-                  {sortedGames.map((game) => (
-                    <option key={game.slug} value={game.slug}>
-                      {game.titleZh}{' '}
-                      {game.price?.finalPrice != null ? `(公开 ¥${game.price.finalPrice})` : '(暂无报价)'}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {estimate && (
-                <div className="wb-estimate-box">
-                  <div className="wb-estimate-nums">
-                    <div>
-                      <span>公开百亿补贴价</span>
-                      <strong>
-                        {formatYuan(
-                          estimate.publicSummary?.subsidyVerified
-                            ? estimate.publicSummary.finalPrice
-                            : null,
-                        )}
-                      </strong>
-                    </div>
-                    <div>
-                      <span>叠上我的券，试算到手价</span>
-                      <strong className="is-accent">
-                        {formatYuan(estimate.estimate.estimatedFinalPrice)}
-                      </strong>
-                    </div>
-                    <div>
-                      <span>券包能再省</span>
-                      <strong>{formatYuan(estimate.estimate.estimatedSavings)}</strong>
-                    </div>
-                  </div>
-                  {estimate.estimate.applied.length > 0 ? (
-                    <ul className="wb-applied-list">
-                      {estimate.estimate.applied.map((a) => (
-                        <li key={a.couponId}>
-                          <span>{a.reason}</span>
-                          <b>-¥{a.discount}</b>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="wb-empty">
-                      {estimate.estimate.blockedReason === 'no_baseline_price'
-                        ? '本地还没有这张卡带的百亿补贴价，点上面的「同步最新报价」。'
-                        : estimate.estimate.blockedReason === 'wallet_not_synced'
-                          ? '先在「自己加一张券」里把你的券加进来。'
-                          : estimate.estimate.blockedReason === 'session_need_verify'
-                            ? '拼多多弹出安全验证，自动查价和提醒先停了。去桌面端手动完成验证后再试。'
-                            : '券包里还没有能用的平台券。'}
-                    </p>
-                  )}
-                  <small className="wb-disclaimer">{estimate.estimate.disclaimer}</small>
-                </div>
-              )}
-            </section>
-          </div>
-        </div>
-      )}
-
-      <section className="wb-card wb-guardrails">
-        <h2>
-          <ShieldCheck size={18} /> 账号状态和三个底线
-        </h2>
-        <div className="wb-guardrail-row">
-          <span>
-            扫码状态：<b>{sessionStateLabel(status?.session.state ?? 'IDLE')}</b>
+        <div className="wb-guard-pills">
+          <span className="wb-guard-pill">
+            <HardDrive size={13} /> 数据目录 <b>{status?.dataDir ?? '~/.cardradar'}</b>
           </span>
-          <span>
-            浏览器占用：
+          <span className="wb-guard-pill">
+            <Database size={13} /> 价格库 <b>{status?.dbPath ?? '~/.cardradar/cardradar.db'}</b>
+          </span>
+          <span className="wb-guard-pill">
+            扫码状态 <b>{sessionStateLabel(status?.session.state ?? 'IDLE')}</b>
+          </span>
+          <span className="wb-guard-pill">
+            浏览器锁{' '}
             <b>
               {status?.profileLock
                 ? `${status.profileLock.owner} (pid ${status.profileLock.pid})`
                 : '空闲'}
             </b>
           </span>
-          <span>
-            匿名报价：<b>{alertConfig?.anonymousShareOptIn ? '已开启' : '关闭'}</b>
+          <span className="wb-guard-pill">
+            匿名报价 <b>{alertConfig?.anonymousShareOptIn ? '已开启' : '关闭'}</b>
           </span>
-          <span>
-            底线：<b>不付款 · 登录信息只留本机 · 遇到验证就停</b>
+          <span className="wb-guard-pill is-safety">
+            底线 <b>不付款 · 不下单 · 登录信息只留本机 · 遇到验证就停</b>
           </span>
         </div>
       </section>
