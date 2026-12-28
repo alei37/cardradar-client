@@ -2134,12 +2134,20 @@ export function WorkbenchPage() {
           </div>
           <pre className="workbench-cmd">pnpm desktop -- --sync --open</pre>
           <div className="wb-landing-actions">
+            <a
+              href="https://github.com/alei37/cardradar-client/releases/latest"
+              target="_blank"
+              rel="noreferrer noopener"
+              className="button button-primary"
+            >
+              <Download size={16} /> 下载安装程序（GitHub Releases）
+            </a>
             <button
               type="button"
-              className="button button-primary"
+              className="button button-ghost"
               onClick={() => void handleCopyDesktopCommand()}
             >
-              <Copy size={16} /> {copyHint === 'copied' ? '已复制启动命令' : '复制 pnpm desktop 命令'}
+              <Copy size={16} /> {copyHint === 'copied' ? '已复制启动命令' : '复制源码启动命令'}
             </button>
             <Link to="/coupon-guide" className="button button-ghost">
               查看领券指南
@@ -2153,9 +2161,13 @@ export function WorkbenchPage() {
               rel="noreferrer noopener"
               className="button button-ghost"
             >
-              查看开源桌面端源码
+              查看开源仓库源码
             </a>
           </div>
+          <p className="wb-note">
+            Windows <code>.exe</code>、Linux <code>.deb</code>、macOS <code>.dmg</code>{' '}
+            开箱即用，安装包自带运行时，无需配置任何环境；上面那条命令是留给想从源码跑的人的。
+          </p>
           {copyHint === 'failed' && (
             <p className="wb-note" role="alert">
               复制失败，请手动选择上方命令复制。

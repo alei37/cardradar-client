@@ -11,11 +11,49 @@ permissions:
 env:
   CHANNEL: stable
   REPO: ${{ github.repository }}
+  NODE_RUNTIME_VERSION: '22.14.0'
+
+# 产物命名（publish-release 会把它们全部算完摘要再一起上传）：
+#   Linux：cardradar-client_<ver>_amd64.deb、cardradar-client-<ver>-linux-x64.tar.gz
+#   轻量更新包：cardradar-client-<ver>-portable.tar.gz（全平台通用，控制在 50MB 内）
+#   Windows：CardRadar-Setup-<ver>-win-x64.exe、CardRadar-<ver>-win-x64-portable.zip
+#   macOS：CardRadar-<ver>-macos-arm64.dmg
 
 jobs:
-  release:
-    name: 打包便携归档并发布
+  build-linux:
+    name: Linux（.deb + 便携包 + 更新包）
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      # 导出仓不携带 pnpm-lock.yaml，CI 每次按各包 package.json 重新解析依赖。
+      - name: 安装依赖
+        run: pnpm install --no-frozen-lockfile
+      - name: 构建（packages/*/dist、apps/desktop/dist、apps/client-web/dist）
+        run: pnpm build
+      - name: 离线测试
+        run: pnpm test
+      - name: 打包 Linux 安装包、便携包与轻量便携更新包
+        run: >
+          node scripts/build-installer.mjs
+          --target=linux-deb,linux-tar,portable-update
+          --node-version=${{ env.NODE_RUNTIME_VERSION }}
+          --out-dir=release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardradar-linux
+          path: |
+            release/*.deb
+            release/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows（安装程序 + 便携 zip）
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -25,15 +63,71 @@ jobs:
           cache: pnpm
       - name: 安装依赖
         run: pnpm install --no-frozen-lockfile
-      - name: 构建
+      - name: 构建（packages/*/dist、apps/desktop/dist、apps/client-web/dist）
         run: pnpm build
-      - name: 离线测试
-        run: pnpm test
+      - name: 用预装的 Inno Setup 6 出安装程序，并打便携 zip
+        run: >
+          node scripts/build-installer.mjs
+          --target=win-iss
+          --node-version=${{ env.NODE_RUNTIME_VERSION }}
+          --out-dir=release
+      - name: 校验安装程序产物确实存在（缺失直接失败）
+        shell: bash
+        run: |
+          set -eu
+          if ! ls release/CardRadar-Setup-*.exe > /dev/null 2>&1; then
+            echo "没有生成 release/CardRadar-Setup-*.exe：Inno Setup 未编译成功，拒绝发布缺少安装程序的 Release。" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardradar-windows
+          path: |
+            release/*.exe
+            release/*.zip
+            release/CardRadar.iss
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS（.app + dmg）
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: 安装依赖
+        run: pnpm install --no-frozen-lockfile
+      - name: 构建（packages/*/dist、apps/desktop/dist、apps/client-web/dist）
+        run: pnpm build
+      - name: 打包 CardRadar.app 与 dmg
+        run: >
+          node scripts/build-installer.mjs
+          --target=macos-dmg
+          --node-version=${{ env.NODE_RUNTIME_VERSION }}
+          --out-dir=release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardradar-macos
+          path: release/*.dmg
+          if-no-files-found: error
+
+  publish-release:
+    name: 汇总产物并发布 GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: 读取版本号与发布标签
         id: meta
         run: |
           set -eu
-          VERSION="$(node -p "require('./package.json').version")"
+          VERSION=$(node -p "require('./package.json').version")
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             TAG="$GITHUB_REF_NAME"
           else
@@ -41,83 +135,139 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "archive=cardradar-client-$VERSION-portable.tar.gz" >> "$GITHUB_OUTPUT"
-      - name: 打包便携预编译归档
-        env:
-          ARCHIVE: ${{ steps.meta.outputs.archive }}
-        run: |
-          set -eu
-          mkdir -p release
-          tar -czf "release/$ARCHIVE" \
-            package.json \
-            pnpm-workspace.yaml \
-            pnpm-lock.yaml \
-            LICENSE \
-            README.md \
-            packages/*/package.json \
-            packages/*/dist \
-            apps/desktop/package.json \
-            apps/desktop/dist \
-            apps/client-web/dist
-      - name: 计算 SHA-256 并生成 latest.json
-        id: manifest
+      - name: 汇总三平台产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: 生成 SHA256SUMS.txt、逐文件 .sha256、latest.json 与 Release Notes
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
-          ARCHIVE: ${{ steps.meta.outputs.archive }}
         run: |
           set -eu
           cd release
-          SHA256="$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)"
-          SIZE="$(wc -c < "$ARCHIVE" | tr -d ' ')"
-          printf '%s  %s\n' "$SHA256" "$ARCHIVE" > "$ARCHIVE.sha256"
-          SHA256="$SHA256" SIZE="$SIZE" node --input-type=module -e '
+          ls -l
+          # 先列出「要随 Release 发布的文件」，同时排除自己生成的文件。
+          find . -maxdepth 1 -type f \
+            ! -name '*.sha256' \
+            ! -name 'SHA256SUMS.txt' \
+            ! -name 'latest.json' \
+            ! -name 'assets.txt' \
+            -printf '%f\n' | sort > assets.txt
+          while IFS= read -r FILE; do sha256sum "$FILE" > "$FILE.sha256"; done < assets.txt
+          while IFS= read -r FILE; do sha256sum "$FILE"; done < assets.txt > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          VERSION="$VERSION" TAG="$TAG" node --input-type=module -e '
           import fs from "node:fs";
+
+          const sums = {};
+          for (const line of fs.readFileSync("SHA256SUMS.txt", "utf8").trim().split("\n")) {
+            const parts = line.trim().split(" ").filter((part) => part.length > 0);
+            if (parts.length >= 2) sums[parts[1]] = parts[0];
+          }
+
           const version = process.env.VERSION ?? "";
           const tag = process.env.TAG ?? "";
-          const archive = process.env.ARCHIVE ?? "";
           const repo = process.env.REPO ?? "";
+          const channel = process.env.CHANNEL ?? "stable";
+          const base = "https://github.com/" + repo + "/releases/download/" + tag + "/";
+          const find = (pattern) => Object.keys(sums).find((name) => pattern.test(name)) ?? null;
+          const sizeOf = (name) => (name ? fs.statSync(name).size : 0);
+          const asset = (platform, filename) =>
+            filename === null
+              ? null
+              : {
+                  platform,
+                  filename,
+                  url: base + filename,
+                  sha256: sums[filename],
+                  size: sizeOf(filename),
+                };
+
+          const portable = find(/portable\.tar\.gz$/);
+          const linuxTar = find(/-linux-x64\.tar\.gz$/);
+          const deb = find(/\.deb$/);
+          const exe = find(/-win-x64\.exe$/);
+          const winZip = find(/-win-x64-portable\.zip$/);
+          const dmg = find(/\.dmg$/);
+
+          const assets = [
+            asset("portable-bundle", portable),
+            asset("installer-linux-x64-deb", deb),
+            asset("portable-linux-x64", linuxTar),
+            asset("installer-windows-x64", exe),
+            asset("portable-windows-x64", winZip),
+            asset("installer-macos-arm64", dmg),
+          ].filter((entry) => entry !== null);
+
           const manifest = {
             version,
             tag,
-            channel: process.env.CHANNEL ?? "stable",
+            channel,
             publishedAt: new Date().toISOString(),
-            notes: ["便携预编译版 " + version + "：工作台一键更新、SHA-256 校验与失败回滚。"],
-            releaseUrl: "https://github.com/" + repo + "/releases/tag/" + tag,
-            assets: [
-              {
-                platform: "portable-bundle",
-                filename: archive,
-                url: "https://github.com/" + repo + "/releases/download/" + tag + "/" + archive,
-                sha256: process.env.SHA256 ?? "",
-                size: Number(process.env.SIZE ?? "0"),
-              },
+            notes: [
+              "免装 Node.js 的跨平台安装包 " + version + "：Windows 安装程序、Linux .deb、macOS dmg，以及全平台通用的轻量便携更新包。",
             ],
+            releaseUrl: "https://github.com/" + repo + "/releases/tag/" + tag,
+            assets,
           };
           fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2) + "\n");
+
+          const rows = [
+            ["Windows 10/11（x64）", exe, "安装程序，装完自动建桌面与开始菜单快捷方式"],
+            ["Windows 便携版（x64）", winZip, "解压即用，双击 CardRadar.vbs 无黑框启动"],
+            ["macOS 11+（Apple Silicon）", dmg, "拖进「应用程序」即可，已内嵌运行时"],
+            ["Ubuntu/Debian（amd64）", deb, "sudo dpkg -i 安装后命令行输入 cardradar"],
+            ["Linux 便携版（x64）", linuxTar, "解压后运行 ./CardRadar，可注册应用菜单"],
+            ["全平台轻量更新包", portable, "工作台一键更新用，不含运行时"],
+          ];
+
+          const lines = [
+            "## CardRadar 卡带雷达 " + tag,
+            "",
+            "安装包已经内嵌 Node.js 22 运行时，**不用另外安装 Node.js**，下载即用。",
+            "",
+            "| 平台 | 下载 | 说明 |",
+            "| --- | --- | --- |",
+          ];
+          for (const row of rows) {
+            if (row[1] === null) continue;
+            lines.push("| " + row[0] + " | [" + row[1] + "](" + base + row[1] + ") | " + row[2] + " |");
+          }
+          lines.push(
+            "",
+            "### 校验方式",
+            "",
+            "下载后可以用同目录下的 SHA256SUMS.txt 核对：",
+            "",
+            "    sha256sum -c SHA256SUMS.txt",
+            "",
+            "### 说明",
+            "",
+            "- 客户端只监听 127.0.0.1，价格库、券包与收藏账本全部留在本机 ~/.cardradar。",
+            "- 不下单、不支付、不兑换积分；遇到安全验证立即停下等你处理。",
+            "- 工作台里的「检查更新」读的是 latest.json，优先走国内镜像。",
+            "",
+          );
+          fs.writeFileSync("RELEASE_NOTES.md", lines.join("\n") + "\n");
           '
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-      - name: 创建 GitHub Release
+          rm -f assets.txt
+      - name: 创建或更新 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
-          ARCHIVE: ${{ steps.meta.outputs.archive }}
         run: |
           set -eu
+          cd release
+          FILES=$(ls | grep -v -E '^RELEASE_NOTES.md$')
           if gh release view "$TAG" > /dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖上传产物。"
-            gh release upload "$TAG" \
-              "release/$ARCHIVE" \
-              "release/$ARCHIVE.sha256" \
-              "release/latest.json" \
-              --clobber
+            gh release upload "$TAG" $FILES --clobber
           else
-            gh release create "$TAG" \
-              "release/$ARCHIVE" \
-              "release/$ARCHIVE.sha256" \
-              "release/latest.json" \
-              --title "CardRadar 客户端 $TAG" \
-              --generate-notes
+            gh release create "$TAG" $FILES \
+              --title "CardRadar 卡带雷达 $TAG" \
+              --notes-file RELEASE_NOTES.md
           fi
       - name: 同步到国内镜像（可选）
         env:
@@ -125,15 +275,20 @@ jobs:
           MIRROR_BASE: ${{ secrets.CARDRADAR_RELEASE_WEBHOOK_URL }}
           MIRROR_TOKEN: ${{ secrets.CARDRADAR_RELEASE_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
-          ARCHIVE: ${{ steps.meta.outputs.archive }}
-          SHA256: ${{ steps.manifest.outputs.sha256 }}
         run: |
           set -eu
           if [ -z "$MIRROR_BASE" ] || [ -z "$MIRROR_TOKEN" ]; then
             echo "仓库没有配置国内镜像推送地址或令牌，本次只发布 GitHub Release。"
             exit 0
           fi
-          BASE="${MIRROR_BASE%/}"
+          cd release
+          ARCHIVE=$(ls | grep -E 'portable\.tar\.gz$' | head -n 1)
+          if [ -z "$ARCHIVE" ]; then
+            echo "没有找到便携更新包，跳过镜像同步。"
+            exit 0
+          fi
+          SHA256=$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)
+          BASE=${MIRROR_BASE%/}
           MIRROR_URL="$BASE/releases/client/$TAG/$ARCHIVE"
           # 先传镜像包：服务端会重算 SHA-256 并强制比对，不一致就不落盘。
           curl -sS -f --retry 3 --retry-delay 5 -X POST \
@@ -141,20 +296,28 @@ jobs:
             -H "Authorization: Bearer $MIRROR_TOKEN" \
             -H "x-cardradar-sha256: $SHA256" \
             -H "content-type: application/octet-stream" \
-            --data-binary @"release/$ARCHIVE" \
+            --data-binary @"$ARCHIVE" \
             -o /dev/null
           # 再推清单，顺手把镜像下载地址写进 assets，工作台就能优先走国内镜像。
-          MIRROR_URL="$MIRROR_URL" node --input-type=module -e '
+          MIRROR_TAG="$TAG" MIRROR_URL="$MIRROR_URL" MIRROR_ARCHIVE="$ARCHIVE" node --input-type=module -e '
           import fs from "node:fs";
-          const file = "release/latest.json";
+          const file = "latest.json";
           const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
-          manifest.assets = manifest.assets.map((asset) => ({ ...asset, mirrorUrl: process.env.MIRROR_URL }));
+          const archive = process.env.MIRROR_ARCHIVE ?? "";
+          const mirrorUrl = process.env.MIRROR_URL ?? "";
+          // 国内镜像只收轻量便携更新包：服务端 schema 对每个 asset 有 50MB 上限，
+          // 45–55MB 的完整安装包留在 GitHub Release 的 latest.json 里即可。
+          manifest.assets = manifest.assets
+            .filter((entry) => entry.platform === "portable-bundle")
+            .map((entry) =>
+              entry.filename === archive ? { ...entry, mirrorUrl } : entry,
+            );
           fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
           '
           curl -sS -f --retry 3 --retry-delay 5 -X POST \
             "$BASE/api/ingest/client-release" \
             -H "Authorization: Bearer $MIRROR_TOKEN" \
             -H "content-type: application/json" \
-            --data-binary @release/latest.json \
+            --data-binary @latest.json \
             -o /dev/null
-          echo "镜像包与更新清单已同步：$BASE"
+          echo "便携包与更新清单已同步到国内镜像：$BASE"

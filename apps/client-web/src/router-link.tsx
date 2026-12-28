@@ -2,7 +2,15 @@ import type { AnchorHTMLAttributes, ReactNode } from 'react';
 
 const MAIN_SITE = 'https://cardradar.cc';
 /** 这些路径属于线上主站，客户端不实现对应页面，点开就直接去线上看。 */
-const MAIN_SITE_PREFIXES = ['/catalog', '/coupon-guide', '/games/', '/tips', '/about'];
+const MAIN_SITE_PREFIXES = [
+  '/catalog',
+  '/hardware',
+  '/accessories',
+  '/coupon-guide',
+  '/games/',
+  '/tips',
+  '/about',
+];
 
 export function resolveHref(to: string): string {
   if (/^https?:\/\//i.test(to) || to.startsWith('#')) return to;

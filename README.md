@@ -1,8 +1,30 @@
 # cardradar-client
 
-CardRadar 的本地客户端。给 Switch 和 Switch 2 玩家用，跑在自己电脑上，Windows、Linux、macOS 都行。
+CardRadar 的本地客户端。给 Switch 和 Switch 2 玩家用，跑在自己电脑上，Windows、Linux、macOS 都有安装包。
 
-线上查价站是 <https://cardradar.cc>。这个仓库只有客户端，不放主站，也不放云端。
+线上查价站是 <https://cardradar.cc>。这个仓库只有客户端，不放站点，也不放云端。
+
+## 下载安装（推荐，无需 Node.js）
+
+[![最新版本](https://img.shields.io/github/v/release/alei37/cardradar-client?label=releases)](https://github.com/alei37/cardradar-client/releases/latest)
+
+安装包在 GitHub Releases 上，直接下：
+
+**<https://github.com/alei37/cardradar-client/releases/latest>**
+
+| 平台 | 文件 | 怎么装 |
+| --- | --- | --- |
+| Windows 64 位 | `CardRadar-Setup-<版本>-win-x64.exe` | 双击走图形安装向导，装完有开始菜单项和桌面快捷方式，卸载在「应用和功能」里 |
+| Windows 64 位（便携） | `CardRadar-<版本>-win-x64-portable.zip` | 解压到任意目录，双击 `CardRadar.vbs`（无黑框窗口，或 `CardRadar.cmd`）就跑，不写注册表 |
+| Linux 64 位 | `cardradar-client_<版本>_amd64.deb` | Debian / Ubuntu 双击安装，或者 `sudo dpkg -i <包名>`，装完应用菜单里有图标 |
+| Linux 64 位（免安装） | `cardradar-client-<版本>-linux-x64.tar.gz` | 解压后跑目录里的启动脚本 |
+| macOS Apple Silicon | `CardRadar-<版本>-macos-arm64.dmg` | 打开 dmg，把 CardRadar 拖进「应用程序」，之后照常双击打开 |
+
+安装包已经自带 Node.js 22 运行时，**电脑上不用装 Node.js，也不用装 pnpm**。装完双击启动，会以独立的应用窗口打开工作台，不是浏览器标签页。扫码登录那一步仍然复用你本机已装的 Chrome 或 Edge，用无头模式起一个，二维码直接显示在工作台里。
+
+第一次启动会在 `~/.cardradar/` 下建目录和数据库。以后有新版本，工作台顶部会提示，下载完先核对 SHA-256 再替换，支持在工作台里一键更新。
+
+> Intel 芯片的 Mac 和 32 位系统目前没有预编译包，只能按下面「从源码跑起来」自己构建。
 
 ## 能做什么
 
@@ -40,7 +62,7 @@ apps/client-web      工作台前端
 
 这些代码你可以逐行看，也可以自己改。
 
-不在这个仓库里的有三块：<https://cardradar.cc> 的主站网页、云端服务端，以及作者自己用来采价格的脚本（包括安卓平板上的采集工具）。这几块要接云端的采集凭据，公开出来也没法直接用，作者不打算放开。
+不在这个仓库里的有三块：<https://cardradar.cc> 的公开网页、云端服务端，以及作者自己用来采价格的脚本（包括安卓平板上的采集工具）。这几块要接云端的采集凭据，公开出来也没法直接用，作者不打算放开。
 
 ## 三条底线
 
@@ -52,7 +74,9 @@ apps/client-web      工作台前端
 
 本地服务只监听 `127.0.0.1`。所有 `/api/local/*` 接口都会检查 Host、Origin，还要一个启动时随机生成的 Token。Token 只放在工作台地址的 `#` 后面，不会跟着请求发到外部。
 
-## 跑起来
+## 从源码跑起来
+
+装好的话看最上面那节就行。想自己跑源码、或者给没有预编译包的系统构建，再往下看。
 
 需要 Node.js 22.12 或更新版本，装好 pnpm，本机有 Chrome 或 Edge。
 
@@ -63,6 +87,16 @@ pnpm desktop -- --sync --open
 ```
 
 第一次启动会在 `~/.cardradar/` 下建目录和数据库。控制台会打印工作台地址，地址里带着这次启动的 Token。`--sync` 表示启动时先拉一次公开价格，`--open` 表示顺手打开浏览器。
+
+### 自己打包安装包
+
+```bash
+pnpm package:linux    # 出 .deb 和 tar.gz
+pnpm package:win      # 出安装程序和便携 zip，在 Windows 上跑
+pnpm package:macos    # 出 .dmg，在 macOS 上跑
+```
+
+产物落在 `release/` 下，命名跟 Releases 里的一致。打包脚本会把 Node.js 22 运行时和构建好的工作台静态文件一起塞进包里，所以装到别的机器上不需要额外装环境。**每个平台只能在对应系统上打**，Linux 的 `.deb` 没法在 macOS 上生成。
 
 ### 常用参数
 
@@ -97,7 +131,7 @@ tests/              离线测试
 pnpm test
 ```
 
-测试不联网，也不开浏览器。覆盖会话状态机的状态流转、领券任务的串行与上限、到手价估算、本地备份导入导出，以及本地接口对 Host、Origin、Token 的校验和备份文件里不出现凭据。更新这块也测了：清单结构校验、SHA-256 强制比对、版本号比较、下载失败和回滚流程。
+测试不联网，也不开浏览器。覆盖会话状态机的状态流转、领券任务的串行与上限、到手价估算、本地备份导入导出，以及本地接口对 Host、Origin、Token 的校验和备份文件里不出现凭据。更新这块也测了：清单结构校验、SHA-256 强制比对、版本号比较、下载失败和回滚流程。打包脚本的产物命名和清单字段同样有断言，改坏了跑 `pnpm test` 会先报出来。
 
 ## 想审计的话，从这里看
 

@@ -4,6 +4,8 @@
  *
  * 用法：
  *   pnpm desktop [--port=18787] [--cloud=https://cardradar.cc] [--data-dir=~/.cardradar] [--sync] [--open]
+ *   pnpm desktop --open          # 优先用本机 Chrome / Edge 以独立应用窗口打开工作台
+ *   pnpm desktop --open --browser  # 强制用系统默认浏览器的普通标签页打开
  *   pnpm desktop [--update-url=<url>] [--no-update-check]
  *   pnpm desktop --port 18787 --cloud https://cardradar.cc --data-dir ~/.cardradar --sync
  *   pnpm desktop --help
@@ -177,13 +179,16 @@ const HELP_TEXT = `CardRadar 本地桌面端
   --update-url <url>   客户端更新清单地址（默认 <cloud>/api/client/latest，国内镜像优先）
   --no-update-check    关闭后台自动检查更新（仍可在工作台手动检查）
   --sync               启动时先从云端同步公开快照
-  --open               启动后自动打开本地工作台
+  --open               启动后自动打开本地工作台（优先 Chrome/Edge 独立应用窗口）
+  --browser            配合 --open 使用：强制用系统默认浏览器的普通标签页打开
   --help               显示帮助
   --version            显示版本
 
 示例:
   pnpm desktop --port=18787 --cloud=https://cardradar.cc --sync
   pnpm desktop --port 18787 --cloud https://cardradar.cc --sync
+  pnpm desktop --open
+  pnpm desktop --open --browser
   pnpm desktop --update-url=https://cardradar.cc/api/client/latest
   pnpm desktop --no-update-check
 `;
@@ -192,13 +197,156 @@ function expandHome(value: string): string {
   return value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : path.resolve(value);
 }
 
-function openBrowser(url: string): void {
-  const platform = process.platform;
+// ---------------------------------------------------------------------------
+// 打开本地工作台
+// ---------------------------------------------------------------------------
+
+/** 判定路径是否是真实文件（Chrome/Edge 探测用，读不到一律当作没有）。 */
+function isExecutableFile(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 各平台 Chrome / Edge / Chromium 的常见安装位置。
+ *
+ * 与 `pdd-browser-adapter.ts` 的候选清单保持一致：领券用哪个浏览器，工作台就用哪个，
+ * 用户不必为两件事分别装两套环境。
+ */
+function appWindowBrowserCandidates(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string[] {
+  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  if (platform === 'win32') {
+    const programFiles = env.ProgramFiles ?? env.PROGRAMFILES ?? 'C:\\Program Files';
+    const programFilesX86 = env['ProgramFiles(x86)'] ?? env.PROGRAMFILES_X86 ?? 'C:\\Program Files (x86)';
+    const localAppData = env.LOCALAPPDATA ?? env.LocalAppData ?? path.win32.join(home, 'AppData', 'Local');
+    const candidates: string[] = [];
+    for (const root of [programFiles, programFilesX86, localAppData]) {
+      candidates.push(path.win32.join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+      candidates.push(path.win32.join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+      candidates.push(path.win32.join(root, 'Chromium', 'Application', 'chrome.exe'));
+    }
+    return candidates;
+  }
+  if (platform === 'darwin') {
+    return [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      path.posix.join(home, 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'),
+      path.posix.join(home, 'Applications', 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'),
+      path.posix.join(home, 'Applications', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+    ];
+  }
+  return [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/snap/bin/chromium',
+    '/usr/bin/microsoft-edge',
+    '/usr/bin/microsoft-edge-stable',
+    '/opt/google/chrome/chrome',
+    '/opt/microsoft/msedge/msedge',
+  ];
+}
+
+/**
+ * 查找可用于 `--app=` 独立窗口的 Chrome / Edge。
+ *
+ * 优先级：`PDD_CHROME_PATH` → `CHROME_PATH` → 各平台常见安装路径。
+ * 显式配置了却不存在时直接判定为「没有」，交给默认浏览器兜底，绝不在这里抛错中断启动。
+ */
+function findAppWindowBrowser(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  exists: (candidate: string) => boolean = isExecutableFile,
+): string | null {
+  for (const value of [env.PDD_CHROME_PATH, env.CHROME_PATH]) {
+    const explicit = typeof value === 'string' ? value.trim() : '';
+    if (explicit) return exists(explicit) ? explicit : null;
+  }
+  for (const candidate of appWindowBrowserCandidates(env, platform)) {
+    if (exists(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * 应用窗口模式的启动参数。
+ *
+ * `--app=<url>` 会拉出一个没有地址栏、没有标签栏的独立窗口，视觉上就是桌面应用；
+ * 首次运行参数只是压制「设为默认浏览器」之类的打扰弹窗。
+ */
+function appWindowArgs(url: string): string[] {
+  return [
+    `--app=${url}`,
+    '--window-size=1440,960',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-features=Translate',
+  ];
+}
+
+/** 用系统默认浏览器打开（Windows `cmd /c start`、macOS `open`、Linux `xdg-open`）。 */
+function openDefaultBrowser(url: string, platform: NodeJS.Platform = process.platform): boolean {
   const cmd = platform === 'darwin' ? 'open' : platform === 'win32' ? 'cmd' : 'xdg-open';
   const cmdArgs = platform === 'win32' ? ['/c', 'start', '', url] : [url];
-  const child = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' });
-  child.on('error', () => undefined);
-  child.unref();
+  try {
+    const child = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' });
+    child.on('error', () => undefined);
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface OpenBrowserOptions {
+  /** 强制用系统默认浏览器的普通标签页打开，不使用 Chrome/Edge 的独立应用窗口。 */
+  plainBrowser?: boolean;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  exists?: (candidate: string) => boolean;
+}
+
+/**
+ * 打开本地工作台。
+ *
+ * 默认优先用本机 Chrome / Edge 的 `--app=` 独立窗口，这样从安装包快捷方式点进来看到的就是
+ * 一个没有地址栏的桌面应用窗口；找不到浏览器或拉起失败时无缝回退到系统默认浏览器，
+ * 并且在拉起失败（`error` 事件）时也只回退一次，不会重复弹窗。
+ */
+export function openBrowser(url: string, options: OpenBrowserOptions = {}): void {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (!options.plainBrowser) {
+    const executable = findAppWindowBrowser(env, platform, options.exists ?? isExecutableFile);
+    if (executable) {
+      let fellBack = false;
+      const fallback = () => {
+        if (fellBack) return;
+        fellBack = true;
+        console.warn('[desktop] Chrome/Edge 独立窗口拉起失败，回退到系统默认浏览器');
+        openDefaultBrowser(url, platform);
+      };
+      try {
+        const child = spawn(executable, appWindowArgs(url), { detached: true, stdio: 'ignore' });
+        child.on('error', fallback);
+        child.unref();
+        return;
+      } catch {
+        fallback();
+        return;
+      }
+    }
+  }
+  openDefaultBrowser(url, platform);
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -364,7 +512,7 @@ async function main(): Promise<void> {
       console.log('  提示：Token 仅放于 URL fragment (#token=...)，不会发往任何外部服务器');
       console.log('==============================================================');
       console.log('');
-      if (args.open) openBrowser(workbenchUrl);
+      if (args.open) openBrowser(workbenchUrl, { plainBrowser: args.browser === true });
     },
   );
 
