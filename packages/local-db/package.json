@@ -1,0 +1,31 @@
+{
+  "name": "@cardradar/local-db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CardRadar 客户端本地只读价格库（node:sqlite，只做公开快照导入与只读查询）",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./db": {
+      "types": "./dist/db.d.ts",
+      "default": "./dist/db.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@cardradar/shared": "workspace:*",
+    "@hono/node-server": "^1.19.6",
+    "hono": "^4.10.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3"
+  }
+}

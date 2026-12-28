@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f6f8" />
+    <meta
+      name="description"
+      content="CardRadar 本地工作台：本机价格库、券包试算、心愿单提醒与卡带收藏回血账本。"
+    />
+    <title>CardRadar 本地工作台</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icon-512.png" />
+    <script>
+      (function () {
+        try {
+          var stored =
+            localStorage.getItem('cardradar:theme') || localStorage.getItem('cardradar-theme');
+          var theme =
+            stored === 'dark' || stored === 'light'
+              ? stored
+              : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light';
+          document.documentElement.dataset.theme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#111318' : '#f5f6f8');
+        } catch (error) {
+          // 加固浏览器环境里 localStorage / matchMedia 可能不可用。
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

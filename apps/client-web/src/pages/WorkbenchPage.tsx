@@ -1,0 +1,3083 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  BellRing,
+  Boxes,
+  CheckCircle2,
+  Copy,
+  Download,
+  HardDrive,
+  Heart,
+  Lock,
+  Plus,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Ticket,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { Link } from '../router-link';
+import {
+  cardTypeLabel,
+  cardTypeShortLabel,
+  formatYuan,
+  type CardType,
+  type GameWithPrice,
+} from '@cardradar/shared';
+import { fetchGames, invalidateApiCache, mediaUrl } from '../api';
+import { CollectionShareButton } from '../components/CollectionShareCard';
+import { StageCard } from '../components/StageCard';
+import { useDocumentTitle } from '../hooks';
+import { cx, relativeTime } from '../format';
+
+type CollectionStatus = 'playing' | 'backlog' | 'beaten' | 'sold';
+type WorkbenchTab = 'cabinet' | 'sentinel' | 'wallet';
+type AlertWebhookFormat = 'generic' | 'bark' | 'feishu' | 'dingtalk';
+
+interface LocalStatus {
+  mode: 'desktop';
+  dataDir: string;
+  dbPath: string;
+  cloudApiBase: string;
+  stats: {
+    games: number;
+    tracked: number;
+    listings: number;
+    observations: number;
+    lastObservedAt: string | null;
+    eshopGames: number;
+    eshopQuotes: number;
+  };
+  syncMeta: { lastSyncedAt: string | null; lastCloudUrl: string | null };
+  walletCount: number;
+  wishlistCount: number;
+  collectionCount: number;
+  alertHitsCount: number;
+  alertsConfig: {
+    desktopNotifications: boolean;
+    checkIntervalMinutes: number;
+    webhookFormat: AlertWebhookFormat;
+    hasWebhook: boolean;
+    anonymousShareOptIn: boolean;
+    anonymousShareCount: number;
+  };
+  sessionState: string;
+  halted: boolean;
+  lastDelivery: { ok: boolean; error: string | null; at: string } | null;
+  scheduler: {
+    enabled: boolean;
+    intervalMs: number;
+    lastCheckedAt: string | null;
+    lastError: string | null;
+  };
+  session: {
+    state: string;
+    accountLabel: string | null;
+    message: string;
+    verifyReason: string | null;
+  };
+  profileLock: { owner: string; pid: number; heartbeatAt: string } | null;
+  guardrails: { paymentFree: boolean; localCredentialsOnly: boolean; haltOnVerify: boolean };
+}
+
+interface LocalCouponItem {
+  id: string;
+  type: 'platform_subsidy' | 'promo_general' | 'regional' | 'checkin' | 'egg_smash' | 'shop' | 'payment_instant';
+  title: string;
+  discountKind: 'fixed_amount' | 'percent';
+  amount: number | null;
+  percent: number | null;
+  maxDiscount: number | null;
+  threshold: number;
+  scope: 'all' | 'category' | 'product' | 'shop' | 'region';
+  scopeRefs: string[];
+  regionCode: string | null;
+  shopId: string | null;
+  validFrom: string;
+  validTo: string;
+  claimedAt: string | null;
+  status: 'available' | 'used' | 'expired' | 'pending_claim' | 'claim_failed';
+  sourceEntry: 'brand_subsidy_activity' | 'coupon_center' | 'checkin_page' | 'egg_smash_page' | 'monthly_card' | 'personal_center';
+  stackable: boolean;
+  requiresVerify: boolean;
+}
+
+interface LocalWallet {
+  accountLabel: string;
+  updatedAt: string;
+  items: LocalCouponItem[];
+}
+
+type QrSessionState = 'IDLE' | 'QR_READY' | 'SCANNING' | 'LOGGED_IN' | 'NEED_VERIFY' | 'EXPIRED';
+
+interface QrLoginSession {
+  sessionId: string;
+  state: QrSessionState;
+  qrImage: string;
+  createdAt: string;
+  expiresAt: string;
+  updatedAt: string;
+  accountLabel: string | null;
+  verifyReason: string | null;
+  message: string;
+}
+
+interface PddApiError {
+  code: string;
+  message: string;
+}
+
+type ClaimEntry = 'brand_subsidy_activity' | 'coupon_center' | 'checkin_page';
+
+type ClaimResultStatus =
+  | 'claimed'
+  | 'already_claimed'
+  | 'no_coupon_found'
+  | 'skipped_threshold'
+  | 'rate_limited'
+  | 'failed'
+  | 'need_verify';
+
+interface CouponClaimResult {
+  taskId: string;
+  status: ClaimResultStatus;
+  coupon: LocalCouponItem | null;
+  message: string;
+  durationMs: number;
+  finishedAt: string;
+}
+
+interface ClaimSummary {
+  executed: number;
+  claimed: number;
+  skipped: number;
+  failed: number;
+  stoppedBy: string;
+  results: CouponClaimResult[];
+}
+
+interface ClaimHistoryResponse {
+  history: CouponClaimResult[];
+  remainingQuota: number;
+  dailyLimit: number;
+  halted: boolean;
+  running: boolean;
+}
+
+interface LocalWishlistRow {
+  slug: string;
+  titleZh: string;
+  targetPrice: number;
+  note?: string;
+  addedAt?: string;
+  publicFinalPrice: number | null;
+  subsidyVerified: boolean;
+  personalizedPrice: number | null;
+  currentBest?: number | null;
+  hitTarget: boolean;
+  haltedReason?: 'session_need_verify';
+}
+
+interface CollectionBaseEntry {
+  id: string;
+  slug: string;
+  purchasePrice: number;
+  purchaseDate: string;
+  region: string;
+  edition: string;
+  cardType: CardType;
+  channel: string;
+  status: CollectionStatus;
+  soldPrice: number | null;
+  soldDate: string | null;
+  note?: string;
+  updatedAt: string;
+}
+
+interface EnrichedCollectionEntry extends CollectionBaseEntry {
+  titleZh: string;
+  platform: string | null;
+  cover: string | null;
+  cardTypes: CardType[];
+  currentMarketPrice: number | null;
+  marketSource: 'subsidy' | 'ordinary' | 'community' | 'none';
+  estimatedResaleValue: number | null;
+  netPlayCost: number | null;
+  keyCardWarning: boolean;
+  ns2UpgradeHint: string | null;
+  eshopLowestCny: number | null;
+  eshopHkCny: number | null;
+}
+
+interface CollectionPortfolioSummary {
+  totalEntries: number;
+  totalOwned: number;
+  totalSold: number;
+  totalInvested: number;
+  totalResaleValue: number;
+  totalRealizedReturn: number;
+  estimatedNetPlayCost: number;
+  avgNetPlayCost: number | null;
+  keyCardCount: number;
+}
+
+interface CollectionResponse {
+  items: EnrichedCollectionEntry[];
+  summary: CollectionPortfolioSummary;
+}
+
+interface AlertConfig {
+  desktopNotifications: boolean;
+  checkIntervalMinutes: number;
+  webhookUrl: string | null;
+  webhookFormat: AlertWebhookFormat;
+  anonymousShareOptIn: boolean;
+  anonymousShareCount: number;
+}
+
+interface AlertCheckResponse {
+  ok?: boolean;
+  halted?: boolean;
+  reason?: string;
+  checkedAt?: string;
+  hits: LocalWishlistRow[];
+  newlyTriggered: LocalWishlistRow[];
+  webhookSent?: boolean;
+  webhookError?: string | null;
+  webhooksSent?: number;
+  lastDelivery?: { ok: boolean; error: string | null; at: string } | null;
+}
+
+interface AlertTestResponse {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+interface EstimateResponse {
+  game: { id: string; slug: string; titleZh: string };
+  publicSummary: { finalPrice: number | null; subsidyVerified?: boolean } | null;
+  estimate: {
+    estimatedFinalPrice: number | null;
+    estimatedSavings: number;
+    blockedReason: string | null;
+    disclaimer: string;
+    applied: Array<{ couponId: string; title: string; discount: number; reason: string }>;
+  };
+}
+
+interface CollectionFormState {
+  slug: string;
+  purchasePrice: string;
+  purchaseDate: string;
+  region: string;
+  cardType: CardType;
+  channel: string;
+  status: CollectionStatus;
+  soldPrice: string;
+  note: string;
+}
+
+interface CouponFormState {
+  title: string;
+  discountKind: 'fixed_amount' | 'percent';
+  threshold: string;
+  discount: string;
+  expiryDate: string;
+  stackable: boolean;
+}
+
+const TOKEN_STORAGE_KEY = 'cardradar_desktop_token';
+const TAB_ORDER: WorkbenchTab[] = ['cabinet', 'sentinel', 'wallet'];
+const CARD_TYPE_OPTIONS: CardType[] = ['ns1', 'ns2_full', 'ns2_hybrid', 'key_card'];
+const STATUS_OPTIONS: CollectionStatus[] = ['playing', 'backlog', 'beaten', 'sold'];
+const COLLECTION_STATUS_LABELS: Record<CollectionStatus, string> = {
+  playing: '在玩',
+  backlog: '待玩',
+  beaten: '已通关',
+  sold: '已售出',
+};
+const COUPON_STATUS_LABELS: Record<LocalCouponItem['status'], string> = {
+  available: '可用',
+  used: '已使用',
+  expired: '已过期',
+  pending_claim: '待领取',
+  claim_failed: '领取失败',
+};
+const CLAIM_ENTRY_OPTIONS: Array<{ value: ClaimEntry; label: string }> = [
+  { value: 'brand_subsidy_activity', label: '百亿补贴活动页' },
+  { value: 'coupon_center', label: '领券中心' },
+  { value: 'checkin_page', label: '每日签到' },
+];
+const CLAIM_RESULT_LABELS: Record<ClaimResultStatus, string> = {
+  claimed: '领到了',
+  already_claimed: '之前领过',
+  no_coupon_found: '没找到券',
+  skipped_threshold: '用不上',
+  rate_limited: '领太快，先缓缓',
+  failed: '没领成',
+  need_verify: '遇到验证',
+};
+const MARKET_SOURCE_LABELS: Record<EnrichedCollectionEntry['marketSource'], string> = {
+  subsidy: '百亿补贴价',
+  ordinary: '普通店铺',
+  community: '社区历史价',
+  none: '暂无报价',
+};
+const REGION_OPTIONS = ['港版', '日版', '美版', '欧版', '国行'];
+const CHANNEL_OPTIONS = ['拼多多百亿补贴', '闲鱼', '京东', '淘宝', '拼多多', '其他'];
+const WEBHOOK_FORMAT_OPTIONS: Array<{ value: AlertWebhookFormat; label: string }> = [
+  { value: 'generic', label: '通用 JSON（generic）' },
+  { value: 'bark', label: 'Bark（iOS 推送）' },
+  { value: 'feishu', label: '飞书机器人' },
+  { value: 'dingtalk', label: '钉钉机器人' },
+];
+
+function todayIsoDate(): string {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${now.getFullYear()}-${month}-${day}`;
+}
+
+function emptyCollectionForm(slug = ''): CollectionFormState {
+  return {
+    slug,
+    purchasePrice: '',
+    purchaseDate: todayIsoDate(),
+    region: '港版',
+    cardType: 'ns1',
+    channel: '拼多多百亿补贴',
+    status: 'playing',
+    soldPrice: '',
+    note: '',
+  };
+}
+
+function newCollectionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `col_${crypto.randomUUID()}`;
+  }
+  return `col_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function emptyCouponForm(): CouponFormState {
+  return {
+    title: '',
+    discountKind: 'fixed_amount',
+    threshold: '0',
+    discount: '',
+    expiryDate: '',
+    stackable: false,
+  };
+}
+
+function newCouponId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `manual_${crypto.randomUUID()}`;
+  }
+  return `manual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function toCollectionPayload(items: CollectionBaseEntry[]): Array<Record<string, unknown>> {
+  return items.map((item) => ({
+    id: item.id,
+    slug: item.slug,
+    purchasePrice: item.purchasePrice,
+    purchaseDate: item.purchaseDate,
+    region: item.region,
+    edition: item.edition,
+    cardType: item.cardType,
+    channel: item.channel,
+    status: item.status,
+    soldPrice: item.soldPrice,
+    soldDate: item.soldDate,
+    ...(item.note !== undefined ? { note: item.note } : {}),
+  }));
+}
+
+function readBootstrapToken(): string {
+  if (typeof window === 'undefined') return '';
+  const hash = window.location.hash;
+  if (hash.startsWith('#token=')) {
+    const token = decodeURIComponent(hash.slice('#token='.length)).trim();
+    if (token) {
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+      return token;
+    }
+  }
+  return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+}
+
+function isLocalhostHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+}
+
+const SESSION_STATE_LABELS: Record<string, string> = {
+  IDLE: '空闲（未扫码）',
+  QR_READY: '二维码已就绪',
+  SCANNING: '等待扫码确认',
+  LOGGED_IN: '已登录',
+  NEED_VERIFY: '需要手动完成验证',
+  EXPIRED: '二维码已过期',
+};
+
+/** 把桌面端会话状态码转成中文展示，未知状态原样返回。 */
+function sessionStateLabel(state: string): string {
+  return SESSION_STATE_LABELS[state] ?? state;
+}
+
+/** 把 ISO 时间转成「14:05」这种只带时分的写法，给领券记录用。 */
+function formatClock(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function presetCoupon(kind: 'v3-300-50' | 'points-200-30' | 'subsidy-85' | 'checkin-5'): LocalCouponItem {
+  const now = new Date();
+  const validFrom = new Date(now.getTime() - 60_000).toISOString();
+  const validTo = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const id = `${kind}-${Date.now().toString(36)}`;
+  const base = {
+    id,
+    scope: 'all' as const,
+    scopeRefs: [],
+    regionCode: null,
+    shopId: null,
+    validFrom,
+    validTo,
+    claimedAt: now.toISOString(),
+    status: 'available' as const,
+    requiresVerify: false,
+  };
+  if (kind === 'v3-300-50') {
+    return {
+      ...base,
+      type: 'platform_subsidy',
+      title: 'V3 满300减50 积分券',
+      discountKind: 'fixed_amount',
+      amount: 50,
+      percent: null,
+      maxDiscount: null,
+      threshold: 300,
+      sourceEntry: 'brand_subsidy_activity',
+      stackable: false,
+    };
+  }
+  if (kind === 'points-200-30') {
+    return {
+      ...base,
+      type: 'platform_subsidy',
+      title: '满200减30 积分券',
+      discountKind: 'fixed_amount',
+      amount: 30,
+      percent: null,
+      maxDiscount: null,
+      threshold: 200,
+      sourceEntry: 'brand_subsidy_activity',
+      stackable: false,
+    };
+  }
+  if (kind === 'subsidy-85') {
+    return {
+      ...base,
+      type: 'platform_subsidy',
+      title: '百亿补贴 85 折券（封顶50）',
+      discountKind: 'percent',
+      amount: null,
+      percent: 15,
+      maxDiscount: 50,
+      threshold: 0,
+      sourceEntry: 'brand_subsidy_activity',
+      stackable: false,
+    };
+  }
+  return {
+    ...base,
+    type: 'checkin',
+    title: '每日签到无门槛 ¥5',
+    discountKind: 'fixed_amount',
+    amount: 5,
+    percent: null,
+    maxDiscount: null,
+    threshold: 0,
+    sourceEntry: 'checkin_page',
+    stackable: true,
+  };
+}
+
+export function WorkbenchPage() {
+  useDocumentTitle('本地工作台 · CardRadar 桌面端');
+  const [token, setToken] = useState<string>(() => readBootstrapToken());
+  const [tokenInput, setTokenInput] = useState('');
+  const [tab, setTab] = useState<WorkbenchTab>('cabinet');
+  const [status, setStatus] = useState<LocalStatus | null>(null);
+  const [wallet, setWallet] = useState<LocalWallet | null>(null);
+  const [wishlist, setWishlist] = useState<LocalWishlistRow[]>([]);
+  const [games, setGames] = useState<GameWithPrice[]>([]);
+  const [collection, setCollection] = useState<CollectionResponse | null>(null);
+  const [activeEntryId, setActiveEntryId] = useState('');
+  const [entryForm, setEntryForm] = useState<CollectionFormState>(() => emptyCollectionForm());
+  const [alertConfig, setAlertConfig] = useState<AlertConfig | null>(null);
+  const [alertDraft, setAlertDraft] = useState<AlertConfig | null>(null);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+    return Notification.permission;
+  });
+  const [savingAlertConfig, setSavingAlertConfig] = useState(false);
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [checkingAlerts, setCheckingAlerts] = useState(false);
+  const checkingAlertsRef = useRef(false);
+  const [selectedSlug, setSelectedSlug] = useState('');
+  const [estimate, setEstimate] = useState<EstimateResponse | null>(null);
+  const [wishSlug, setWishSlug] = useState('');
+  const [wishTarget, setWishTarget] = useState('220');
+  const [syncing, setSyncing] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [authMessage, setAuthMessage] = useState('');
+  const [syncRevision, setSyncRevision] = useState(0);
+  const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
+  const [couponForm, setCouponForm] = useState<CouponFormState>(() => emptyCouponForm());
+  const [soldEditor, setSoldEditor] = useState<{ entryId: string; value: string } | null>(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [copyHint, setCopyHint] = useState<'copied' | 'failed' | ''>('');
+  const [qrSession, setQrSession] = useState<QrLoginSession | null>(null);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [qrError, setQrError] = useState('');
+  const [qrNow, setQrNow] = useState(() => Date.now());
+  const [pddSyncBusy, setPddSyncBusy] = useState(false);
+  const [claimEntries, setClaimEntries] = useState<ClaimEntry[]>(() =>
+    CLAIM_ENTRY_OPTIONS.map((option) => option.value),
+  );
+  const [claimBusy, setClaimBusy] = useState(false);
+  const [claimMessage, setClaimMessage] = useState('');
+  const [claimError, setClaimError] = useState('');
+  const [claimHistory, setClaimHistory] = useState<CouponClaimResult[]>([]);
+  const [claimRemainingQuota, setClaimRemainingQuota] = useState<number | null>(null);
+  const [claimDailyLimit, setClaimDailyLimit] = useState<number | null>(null);
+  const [claimHalted, setClaimHalted] = useState(false);
+  const [claimRunning, setClaimRunning] = useState(false);
+  const qrPollBusyRef = useRef(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const tabRefs = useRef<Record<WorkbenchTab, HTMLButtonElement | null>>({
+    cabinet: null,
+    sentinel: null,
+    wallet: null,
+  });
+  const localHost = isLocalhostHost();
+
+  const localFetch = useCallback(
+    async <T,>(url: string, init?: RequestInit): Promise<T> => {
+      const response = await fetch(url, {
+        ...init,
+        headers: {
+          accept: 'application/json',
+          ...(init?.body ? { 'content-type': 'application/json' } : {}),
+          authorization: `Bearer ${token}`,
+          ...(init?.headers ?? {}),
+        },
+      });
+      if (response.status === 401) {
+        try {
+          sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+        } catch {
+          // 无法访问 sessionStorage 时仍然清空内存中的解锁码并回到解锁页。
+        }
+        setToken('');
+        setStatus(null);
+        setAuthMessage(
+          '本机解锁码已失效或已更新：重启桌面端会生成新的本机一次性解锁码，请把终端新打印的完整链接或解锁码粘贴到下方重新解锁。',
+        );
+        throw new Error('本机解锁码已失效，请重新粘贴终端打印的新解锁码。');
+      }
+      const json = (await response.json().catch(() => ({}))) as { message?: string } & T;
+      if (!response.ok) throw new Error(json.message ?? `请求失败（HTTP ${response.status}）`);
+      return json;
+    },
+    [token],
+  );
+
+  const loadAll = useCallback(async () => {
+    if (!localHost || !token) return;
+    setError('');
+    try {
+      const [s, w, wl, col, cfg, g] = await Promise.all([
+        localFetch<LocalStatus>('/api/local/status'),
+        localFetch<LocalWallet>('/api/local/wallet'),
+        localFetch<{ items: LocalWishlistRow[] }>('/api/local/wishlist'),
+        localFetch<CollectionResponse>('/api/local/collection'),
+        localFetch<AlertConfig>('/api/local/alerts/config'),
+        fetchGames(),
+      ]);
+      setStatus(s);
+      setWallet(w);
+      setWishlist(wl.items);
+      setCollection(col);
+      setAlertConfig(cfg);
+      setAlertDraft(cfg);
+      setGames(g.games);
+      const priced = g.games.find((item) => item.price?.subsidyVerified) ?? g.games[0];
+      const initialSlug = priced?.slug ?? '';
+      setSelectedSlug((prev) => prev || initialSlug);
+      setWishSlug((prev) => prev || initialSlug);
+      setEntryForm((prev) => (prev.slug ? prev : { ...prev, slug: initialSlug }));
+      setActiveEntryId((prev) =>
+        prev && col.items.some((item) => item.id === prev) ? prev : (col.items[0]?.id ?? ''),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '连接桌面端失败');
+    }
+  }, [localFetch, localHost, token]);
+
+  const refreshStatus = useCallback(async () => {
+    if (!localHost || !token) return;
+    try {
+      const s = await localFetch<LocalStatus>('/api/local/status');
+      setStatus(s);
+    } catch {
+      // 401 已由 localFetch 统一回到解锁页；其它错误由触发本次刷新的动作负责展示。
+    }
+  }, [localFetch, localHost, token]);
+
+  const refreshWallet = useCallback(async () => {
+    if (!localHost || !token) return;
+    try {
+      const next = await localFetch<LocalWallet>('/api/local/wallet');
+      setWallet(next);
+    } catch {
+      // 券包刷新失败不打断登录流程，用户还可以手动点「同步我的券包」。
+    }
+  }, [localFetch, localHost, token]);
+
+  const loadClaimHistory = useCallback(async () => {
+    if (!localHost || !token) return;
+    try {
+      const res = await localFetch<ClaimHistoryResponse>('/api/local/pdd/claim/history');
+      setClaimHistory(res.history ?? []);
+      setClaimRemainingQuota(res.remainingQuota);
+      setClaimDailyLimit(res.dailyLimit);
+      setClaimHalted(Boolean(res.halted));
+      setClaimRunning(Boolean(res.running));
+    } catch {
+      // 还没登录时历史接口可能拿不到数据，这里不打扰用户。
+    }
+  }, [localFetch, localHost, token]);
+
+  useEffect(() => {
+    void loadClaimHistory();
+  }, [loadClaimHistory]);
+
+  // 二维码还剩多少秒过期，每秒算一次。
+  useEffect(() => {
+    if (!qrSession) return;
+    if (qrSession.state !== 'QR_READY' && qrSession.state !== 'SCANNING') return;
+    setQrNow(Date.now());
+    const timer = window.setInterval(() => setQrNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [qrSession]);
+
+  // 二维码出来后每 2.5 秒问一次登录结果，登录成功、过期或遇到验证就停。
+  useEffect(() => {
+    if (!qrSession) return;
+    if (qrSession.state !== 'QR_READY' && qrSession.state !== 'SCANNING') return;
+    const sessionId = qrSession.sessionId;
+    if (!sessionId) return;
+    let cancelled = false;
+    const poll = async () => {
+      if (qrPollBusyRef.current) return;
+      qrPollBusyRef.current = true;
+      try {
+        const res = await localFetch<{
+          ok: boolean;
+          session: QrLoginSession;
+          error?: PddApiError;
+        }>(`/api/local/pdd/qr/poll?sessionId=${encodeURIComponent(sessionId)}`);
+        if (cancelled) return;
+        if (res.session) {
+          setQrSession(res.session);
+          if (res.session.state === 'LOGGED_IN') {
+            setQrError('');
+            setClaimMessage('');
+            setClaimHalted(false);
+            setQrNow(Date.now());
+            await refreshStatus();
+            await refreshWallet();
+            await loadClaimHistory();
+          }
+          if (res.session.state === 'NEED_VERIFY') {
+            setQrError('');
+            setClaimHalted(true);
+          }
+        }
+        if (!res.ok && res.error?.message) setQrError(res.error.message);
+      } catch (err) {
+        if (!cancelled) {
+          setQrError(err instanceof Error ? err.message : '查询扫码结果失败，请稍后再试。');
+        }
+      } finally {
+        qrPollBusyRef.current = false;
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [qrSession, localFetch, refreshStatus, refreshWallet, loadClaimHistory]);
+
+  const handleStartQr = async () => {
+    setQrBusy(true);
+    setQrError('');
+    try {
+      const res = await localFetch<{
+        ok: boolean;
+        session: QrLoginSession;
+        error?: PddApiError;
+      }>('/api/local/pdd/qr/start', { method: 'POST', body: JSON.stringify({}) });
+      if (res.session) setQrSession(res.session);
+      setQrNow(Date.now());
+      if (!res.ok) setQrError(res.error?.message ?? '二维码没生成出来，请稍后再试。');
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : '二维码没生成出来，请稍后再试。');
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
+  const handleLogoutPdd = async () => {
+    setQrBusy(true);
+    setQrError('');
+    try {
+      const res = await localFetch<{ ok: boolean; session: QrLoginSession }>(
+        '/api/local/pdd/logout',
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      setQrSession(res.session ?? null);
+      setClaimMessage('');
+      setNotice('已退出拼多多登录。');
+      await refreshStatus();
+      await loadClaimHistory();
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : '退出登录没成功，请稍后再试。');
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
+  const handleResumeVerify = async () => {
+    setQrBusy(true);
+    setQrError('');
+    try {
+      const res = await localFetch<{ ok: boolean; session: QrLoginSession; halted: boolean }>(
+        '/api/local/pdd/claim/resume',
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      if (res.session) setQrSession(res.session);
+      setClaimHalted(Boolean(res.halted));
+      setNotice(
+        res.halted
+          ? '还没完全恢复，请先在拼多多里把验证做完，再点一次「我已验证，继续」。'
+          : '验证已确认，可以接着用了。',
+      );
+      await refreshStatus();
+      await loadClaimHistory();
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : '恢复没成功，请稍后再试。');
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
+  const handleSyncPddWallet = async () => {
+    setPddSyncBusy(true);
+    setQrError('');
+    try {
+      const res = await localFetch<{
+        ok: boolean;
+        wallet?: LocalWallet;
+        syncedCount: number;
+        halted?: boolean;
+        error?: PddApiError;
+      }>('/api/local/pdd/wallet/sync', { method: 'POST', body: JSON.stringify({}) });
+      if (res.wallet) {
+        setWallet({
+          accountLabel: res.wallet.accountLabel,
+          updatedAt: res.wallet.updatedAt,
+          items: res.wallet.items,
+        });
+      }
+      if (res.halted) setClaimHalted(true);
+      if (!res.ok) {
+        setQrError(res.error?.message ?? '券包没同步成功，请稍后再试。');
+        await loadClaimHistory();
+        return;
+      }
+      setSyncRevision((revision) => revision + 1);
+      setNotice(`已同步 ${res.syncedCount} 张券，下面的到手价已经按新券包重新算过。`);
+      await refreshStatus();
+      await loadClaimHistory();
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : '券包没同步成功，请稍后再试。');
+    } finally {
+      setPddSyncBusy(false);
+    }
+  };
+
+  const handleRunClaim = async () => {
+    if (claimEntries.length === 0) {
+      setClaimError('先勾一个要去的入口。');
+      return;
+    }
+    setClaimBusy(true);
+    setClaimError('');
+    setClaimMessage('正在按顺序去领券，每步会隔几秒，先别关页面……');
+    try {
+      const res = await localFetch<{
+        ok: boolean;
+        summary?: ClaimSummary;
+        wallet?: LocalWallet;
+        halted?: boolean;
+        error?: PddApiError;
+      }>('/api/local/pdd/claim/run', {
+        method: 'POST',
+        body: JSON.stringify({ entries: claimEntries }),
+      });
+      if (res.wallet) {
+        setWallet({
+          accountLabel: res.wallet.accountLabel,
+          updatedAt: res.wallet.updatedAt,
+          items: res.wallet.items,
+        });
+      }
+      if (res.halted) setClaimHalted(true);
+      if (res.summary) {
+        setClaimMessage(
+          `这轮走了 ${res.summary.executed} 步，领到 ${res.summary.claimed} 张，跳过 ${res.summary.skipped} 张，没领成 ${res.summary.failed} 张。`,
+        );
+      }
+      if (!res.ok) {
+        setClaimError(res.error?.message ?? '这轮没领成，请稍后再试。');
+      } else if (res.halted) {
+        setClaimError('拼多多那边弹出验证，已经自动停手了。');
+      }
+      setSyncRevision((revision) => revision + 1);
+      await refreshStatus();
+      await loadClaimHistory();
+    } catch (err) {
+      setClaimError(err instanceof Error ? err.message : '这轮没领成，请稍后再试。');
+    } finally {
+      setClaimBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (!localHost || !token || !selectedSlug) return;
+    let cancelled = false;
+    localFetch<EstimateResponse>(`/api/local/estimate/${encodeURIComponent(selectedSlug)}`)
+      .then((res) => {
+        if (!cancelled) setEstimate(res);
+      })
+      .catch(() => {
+        if (!cancelled) setEstimate(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [localFetch, localHost, token, selectedSlug, wallet?.updatedAt, syncRevision]);
+
+  const sortedGames = useMemo(
+    () =>
+      [...games].sort(
+        (a, b) =>
+          Number(Boolean(b.price?.subsidyVerified)) - Number(Boolean(a.price?.subsidyVerified)) ||
+          a.titleZh.localeCompare(b.titleZh, 'zh-CN'),
+      ),
+    [games],
+  );
+
+  const activeEntry = useMemo(() => {
+    if (!collection || collection.items.length === 0) return null;
+    return collection.items.find((item) => item.id === activeEntryId) ?? collection.items[0] ?? null;
+  }, [collection, activeEntryId]);
+
+  // 收藏柜为空时，3D 展台回退展示目录中的第一款卡带，保证舞台永远有内容。
+  const activeCabinetGame = useMemo<GameWithPrice | null>(() => {
+    if (activeEntry) {
+      const matched = games.find((game) => game.slug === activeEntry.slug);
+      if (matched) return matched;
+    }
+    return sortedGames[0] ?? null;
+  }, [activeEntry, games, sortedGames]);
+
+  const persistCollection = useCallback(
+    async (items: CollectionBaseEntry[]): Promise<CollectionResponse | null> => {
+      try {
+        const res = await localFetch<CollectionResponse>('/api/local/collection', {
+          method: 'PUT',
+          body: JSON.stringify({ items: toCollectionPayload(items) }),
+        });
+        setCollection(res);
+        setStatus((prev) => (prev ? { ...prev, collectionCount: res.items.length } : prev));
+        await refreshStatus();
+        return res;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '保存卡带收藏失败');
+        return null;
+      }
+    },
+    [localFetch, refreshStatus],
+  );
+
+  const handleSyncCloud = async () => {
+    setSyncing(true);
+    setNotice('');
+    setError('');
+    try {
+      const res = await localFetch<{
+        imported: { games: number; observationsInserted: number; dailyBestUpserted: number; eshopUpserted: number };
+      }>('/api/local/sync', { method: 'POST', body: JSON.stringify({}) });
+      setNotice(
+        `同步完成：目录 ${res.imported.games} 款，新增报价 ${res.imported.observationsInserted} 条，日历史 ${res.imported.dailyBestUpserted} 条，eShop ${res.imported.eshopUpserted} 条。`,
+      );
+      invalidateApiCache();
+      setSyncRevision((revision) => revision + 1);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '同步最新报价失败');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const saveWalletItems = async (nextItems: LocalCouponItem[]): Promise<boolean> => {
+    try {
+      const next = await localFetch<LocalWallet>('/api/local/wallet', {
+        method: 'PUT',
+        body: JSON.stringify({ accountLabel: wallet?.accountLabel ?? '本机券包', items: nextItems }),
+      });
+      setWallet(next);
+      await refreshStatus();
+      setNotice('已更新本机券包（只存在本地，不会上传）。');
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存券包失败');
+      return false;
+    }
+  };
+
+  const handleAddWishlist = async () => {
+    const targetPrice = Number(wishTarget);
+    if (!wishSlug || !Number.isFinite(targetPrice) || targetPrice <= 0) return;
+    const next = [
+      ...wishlist
+        .filter((item) => item.slug !== wishSlug)
+        .map((item) => ({ slug: item.slug, targetPrice: item.targetPrice, note: item.note })),
+      { slug: wishSlug, targetPrice },
+    ];
+    try {
+      await localFetch('/api/local/wishlist', { method: 'PUT', body: JSON.stringify({ items: next }) });
+      const refreshed = await localFetch<{ items: LocalWishlistRow[] }>('/api/local/wishlist');
+      setWishlist(refreshed.items);
+      await refreshStatus();
+      setNotice('心愿单的目标价已更新。');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存心愿单失败');
+    }
+  };
+
+  const handleRemoveWishlist = async (slug: string) => {
+    try {
+      const next = wishlist
+        .filter((item) => item.slug !== slug)
+        .map((item) => ({ slug: item.slug, targetPrice: item.targetPrice, note: item.note }));
+      await localFetch('/api/local/wishlist', { method: 'PUT', body: JSON.stringify({ items: next }) });
+      const refreshed = await localFetch<{ items: LocalWishlistRow[] }>('/api/local/wishlist');
+      setWishlist(refreshed.items);
+      await refreshStatus();
+      setNotice('已从心愿单移除。');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '移除心愿单失败');
+    }
+  };
+
+  const handleEntryFormSlugChange = (slug: string) => {
+    const game = games.find((item) => item.slug === slug);
+    setEntryForm((prev) => ({
+      ...prev,
+      slug,
+      cardType: game?.cardType ?? prev.cardType,
+    }));
+  };
+
+  const handleAddCollectionEntry = async () => {
+    setError('');
+    setNotice('');
+    if (!entryForm.slug) {
+      setError('请选择要录入的卡带。');
+      return;
+    }
+    const purchasePrice = Number(entryForm.purchasePrice);
+    if (
+      entryForm.purchasePrice.trim() === '' ||
+      !Number.isFinite(purchasePrice) ||
+      purchasePrice < 0 ||
+      purchasePrice > 10_000
+    ) {
+      setError('请输入 0–10000 元之间的购入价。');
+      return;
+    }
+    let soldPrice: number | null = null;
+    if (entryForm.status === 'sold' && entryForm.soldPrice.trim() !== '') {
+      const parsedSold = Number(entryForm.soldPrice);
+      if (!Number.isFinite(parsedSold) || parsedSold < 0 || parsedSold > 10_000) {
+        setError('请输入 0–10000 元之间的回血金额。');
+        return;
+      }
+      soldPrice = parsedSold;
+    }
+    const newEntry: CollectionBaseEntry = {
+      id: newCollectionId(),
+      slug: entryForm.slug,
+      purchasePrice,
+      purchaseDate: entryForm.purchaseDate || todayIsoDate(),
+      region: entryForm.region.trim() || '未知',
+      edition: '标准版',
+      cardType: entryForm.cardType,
+      channel: entryForm.channel.trim() || '未知',
+      status: entryForm.status,
+      soldPrice,
+      soldDate: entryForm.status === 'sold' ? todayIsoDate() : null,
+      updatedAt: new Date().toISOString(),
+      ...(entryForm.note.trim() ? { note: entryForm.note.trim() } : {}),
+    };
+    const res = await persistCollection([...(collection?.items ?? []), newEntry]);
+    if (!res) return;
+    const added = res.items.find((item) => item.id === newEntry.id) ?? res.items[res.items.length - 1];
+    if (added) setActiveEntryId(added.id);
+    setEntryForm((prev) => ({
+      ...prev,
+      purchasePrice: '',
+      soldPrice: '',
+      note: '',
+      status: 'playing',
+    }));
+    setNotice('已存进本机收藏柜，可以在 3D 展台看回血和净玩成本。');
+  };
+
+  const handleCollectionStatusChange = async (
+    entry: EnrichedCollectionEntry,
+    nextStatus: CollectionStatus,
+  ) => {
+    if (nextStatus === entry.status) return;
+    setDeleteConfirmId(null);
+    if (nextStatus === 'sold') {
+      const suggestion =
+        entry.estimatedResaleValue ?? entry.currentMarketPrice ?? Math.round(entry.purchasePrice * 0.8);
+      setSoldEditor({ entryId: entry.id, value: String(suggestion) });
+      return;
+    }
+    setSoldEditor((prev) => (prev?.entryId === entry.id ? null : prev));
+    const res = await persistCollection(
+      (collection?.items ?? []).map((item) =>
+        item.id === entry.id
+          ? { ...item, status: nextStatus, soldPrice: null, soldDate: null }
+          : item,
+      ),
+    );
+    if (!res) return;
+    setNotice(
+      `已将「${entry.titleZh}」改成「${COLLECTION_STATUS_LABELS[nextStatus]}」。`,
+    );
+  };
+
+  const handleConfirmSold = async (entry: EnrichedCollectionEntry) => {
+    if (!soldEditor || soldEditor.entryId !== entry.id) return;
+    const input = soldEditor.value;
+    const parsed = Number(input);
+    if (input.trim() === '' || !Number.isFinite(parsed) || parsed < 0 || parsed > 10_000) {
+      setError('回血金额不对，请填 0–10000 元。');
+      return;
+    }
+    setError('');
+    setSoldEditor(null);
+    const res = await persistCollection(
+      (collection?.items ?? []).map((item) =>
+        item.id === entry.id
+          ? { ...item, status: 'sold', soldPrice: parsed, soldDate: todayIsoDate() }
+          : item,
+      ),
+    );
+    if (!res) return;
+    setNotice(`已记下「${entry.titleZh}」回血 ${formatYuan(parsed)}。`);
+  };
+
+  const handleDeleteCollectionEntry = async (entry: EnrichedCollectionEntry) => {
+    setDeleteConfirmId(null);
+    const res = await persistCollection(
+      (collection?.items ?? []).filter((item) => item.id !== entry.id),
+    );
+    if (!res) return;
+    if (activeEntryId === entry.id) setActiveEntryId(res.items[0]?.id ?? '');
+    setNotice(`已从收藏柜移除「${entry.titleZh}」。`);
+  };
+
+  const handleExportCollection = async () => {
+    setError('');
+    setNotice('');
+    try {
+      const payload = await localFetch<unknown>('/api/local/collection/export');
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'cardradar-collection.json';
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+      setNotice('已导出收藏（cardradar-collection.json）。');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导出收藏失败');
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setError('');
+    setNotice('');
+    setBackupBusy('export');
+    try {
+      const payload = await localFetch<unknown>('/api/local/backup');
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `cardradar-local-backup-${todayIsoDate()}.json`;
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+      setNotice(
+        '已导出本机备份（只含收藏 / 心愿单 / 券包，不含解锁码、登录信息或推送地址）。',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导出本机备份失败');
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    setError('');
+    setNotice('');
+    setBackupBusy('import');
+    try {
+      const text = await file.text();
+      let payload: unknown;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        throw new Error('这个备份文件读不了，请换一个。');
+      }
+      const res = await localFetch<{
+        ok: boolean;
+        importedAt: string;
+        counts: { collection: number; wishlist: number; wallet: number };
+      }>('/api/local/backup', { method: 'POST', body: JSON.stringify(payload) });
+      setNotice(
+        `已导入本机备份：收藏 ${res.counts.collection} 条、心愿单 ${res.counts.wishlist} 条、券包 ${res.counts.wallet} 张，都合并进去了，原来的数据还在。`,
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导入本机备份失败');
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleAddCustomCoupon = async () => {
+    setError('');
+    setNotice('');
+    const title = couponForm.title.trim();
+    if (!title) {
+      setError('先写个券的名字。');
+      return;
+    }
+    const threshold = couponForm.threshold.trim() === '' ? 0 : Number(couponForm.threshold);
+    if (!Number.isFinite(threshold) || threshold < 0 || threshold > 10_000) {
+      setError('使用门槛请填 0–10000 元。');
+      return;
+    }
+    const discount = Number(couponForm.discount);
+    if (couponForm.discount.trim() === '' || !Number.isFinite(discount) || discount <= 0) {
+      setError('优惠金额或折扣没填对。');
+      return;
+    }
+    let amount: number | null = null;
+    let percent: number | null = null;
+    if (couponForm.discountKind === 'fixed_amount') {
+      if (discount > 10_000) {
+        setError('优惠金额请填 0–10000 元。');
+        return;
+      }
+      amount = discount;
+    } else {
+      if (discount >= 100) {
+        setError('折扣请填小于 100 的数，比如 85 就是 85 折。');
+        return;
+      }
+      percent = Math.round((100 - discount) * 100) / 100;
+    }
+    const now = new Date();
+    let validTo: string;
+    if (couponForm.expiryDate) {
+      const parsedExpiry = new Date(`${couponForm.expiryDate}T23:59:59`);
+      if (Number.isNaN(parsedExpiry.getTime())) {
+        setError('有效期日期不对。');
+        return;
+      }
+      validTo = parsedExpiry.toISOString();
+    } else {
+      validTo = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    }
+    const item: LocalCouponItem = {
+      id: newCouponId(),
+      type: 'promo_general',
+      title,
+      discountKind: couponForm.discountKind,
+      amount,
+      percent,
+      maxDiscount: null,
+      threshold,
+      scope: 'all',
+      scopeRefs: [],
+      regionCode: null,
+      shopId: null,
+      validFrom: new Date(now.getTime() - 60_000).toISOString(),
+      validTo,
+      claimedAt: now.toISOString(),
+      status: 'available',
+      sourceEntry: 'coupon_center',
+      stackable: couponForm.stackable,
+      requiresVerify: false,
+    };
+    const ok = await saveWalletItems([...(wallet?.items ?? []), item]);
+    if (!ok) return;
+    setCouponForm(emptyCouponForm());
+    setNotice('已把这张券记进本机券包（只保存在本机）。');
+  };
+
+  const handleCopyDesktopCommand = async () => {
+    const command = 'pnpm desktop -- --sync --open';
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(command);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = command;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+      }
+      setCopyHint('copied');
+      window.setTimeout(() => setCopyHint((current) => (current === 'copied' ? '' : current)), 2500);
+    } catch {
+      setCopyHint('failed');
+    }
+  };
+
+  const requestNotificationPermission = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setError('这个浏览器不支持桌面通知。');
+      return;
+    }
+    try {
+      const permission = await Notification.requestPermission();
+      setNotificationPermission(permission);
+      setNotice(
+        permission === 'granted'
+          ? '浏览器通知已打开，心愿单到了目标价会提醒你。'
+          : '浏览器通知还没开，之后可以在浏览器的网站设置里允许。',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '申请通知权限失败');
+    }
+  };
+
+  const runAlertCheck = useCallback(
+    async (options?: { silent?: boolean; force?: boolean }) => {
+      if (!localHost || !token || checkingAlertsRef.current) return;
+      checkingAlertsRef.current = true;
+      setCheckingAlerts(true);
+      try {
+        const result = await localFetch<AlertCheckResponse>('/api/local/alerts/check', {
+          method: 'POST',
+          body: JSON.stringify(options?.force ? { force: true } : {}),
+        });
+        if (result.halted) {
+          const refreshedHalted = await localFetch<{ items: LocalWishlistRow[] }>('/api/local/wishlist');
+          setWishlist(refreshedHalted.items);
+          await refreshStatus();
+          if (!options?.silent) {
+            setNotice(
+              '拼多多弹出安全验证，自动查价已暂停。请先在桌面端手动完成验证，之后会继续查价。',
+            );
+          }
+          return;
+        }
+        let notified = 0;
+        const canNotify =
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted' &&
+          alertConfig?.desktopNotifications === true;
+        if (canNotify && result.newlyTriggered.length > 0) {
+          for (const hit of result.newlyTriggered) {
+            try {
+              new Notification(`CardRadar 到价提醒：${hit.titleZh}`, {
+                body: `现在 ${formatYuan(hit.currentBest ?? hit.personalizedPrice)}，目标 ${formatYuan(hit.targetPrice)}`,
+                tag: `cardradar-wish-${hit.slug}`,
+              });
+              notified += 1;
+            } catch {
+              // 某些浏览器在构造函数阶段抛错时保持其余提醒继续。
+            }
+          }
+        }
+        const refreshed = await localFetch<{ items: LocalWishlistRow[] }>('/api/local/wishlist');
+        setWishlist(refreshed.items);
+        await refreshStatus();
+
+        const parts: string[] = [];
+        if (result.newlyTriggered.length > 0) {
+          parts.push(`这次有 ${result.newlyTriggered.length} 条心愿单到了目标价`);
+        } else if (result.hits.length > 0) {
+          parts.push(`现在有 ${result.hits.length} 条到了目标价，没有新的提醒`);
+        } else {
+          parts.push('这次查价没碰到目标价');
+        }
+        if (notified > 0) parts.push(`发了 ${notified} 条浏览器通知`);
+        if (result.newlyTriggered.length > 0 && alertConfig?.desktopNotifications && notified === 0) {
+          parts.push('浏览器通知没开');
+        }
+        if (result.webhookSent) parts.push('推送已发出');
+        if (result.webhookError) parts.push(`推送失败：${result.webhookError}`);
+        if (!options?.silent || result.newlyTriggered.length > 0) setNotice(parts.join('；'));
+      } catch (err) {
+        if (!options?.silent) setError(err instanceof Error ? err.message : '查价提醒失败');
+      } finally {
+        checkingAlertsRef.current = false;
+        setCheckingAlerts(false);
+      }
+    },
+    [alertConfig, localFetch, localHost, refreshStatus, token],
+  );
+
+  // 工作台打开且页面可见时，按本机配置的间隔自动查价；卸载时清理定时器。
+  useEffect(() => {
+    if (!localHost || !token || !alertConfig) return undefined;
+    const minutes = Math.min(1440, Math.max(5, Math.floor(alertConfig.checkIntervalMinutes || 30)));
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void runAlertCheck({ silent: true });
+    }, minutes * 60_000);
+    return () => window.clearInterval(timer);
+  }, [alertConfig, localHost, runAlertCheck, token]);
+
+  const handleSaveAlertConfig = async () => {
+    if (!alertDraft) return;
+    const minutes = Number(alertDraft.checkIntervalMinutes);
+    if (!Number.isInteger(minutes) || minutes < 5 || minutes > 1440) {
+      setError('自动查价间隔请填 5–1440 之间的整数分钟。');
+      return;
+    }
+    const webhookUrl = alertDraft.webhookUrl?.trim() ?? '';
+    if (webhookUrl && !/^https?:\/\//i.test(webhookUrl)) {
+      setError('推送地址需要以 http:// 或 https:// 开头。');
+      return;
+    }
+    setSavingAlertConfig(true);
+    setError('');
+    setNotice('');
+    try {
+      const next = await localFetch<AlertConfig>('/api/local/alerts/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          desktopNotifications: alertDraft.desktopNotifications,
+          checkIntervalMinutes: minutes,
+          webhookUrl: webhookUrl || null,
+          webhookFormat: alertDraft.webhookFormat,
+          anonymousShareOptIn: alertDraft.anonymousShareOptIn,
+        }),
+      });
+      setAlertConfig(next);
+      setAlertDraft(next);
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              alertsConfig: {
+                desktopNotifications: next.desktopNotifications,
+                checkIntervalMinutes: next.checkIntervalMinutes,
+                webhookFormat: next.webhookFormat,
+                hasWebhook: Boolean(next.webhookUrl),
+                anonymousShareOptIn: next.anonymousShareOptIn,
+                anonymousShareCount: next.anonymousShareCount,
+              },
+            }
+          : prev,
+      );
+      setNotice('提醒设置已保存到本机。');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存提醒设置失败');
+    } finally {
+      setSavingAlertConfig(false);
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    if (!alertDraft) return;
+    const webhookUrl = alertDraft.webhookUrl?.trim() ?? '';
+    if (!webhookUrl) {
+      setError('先填推送地址，再发测试。');
+      return;
+    }
+    if (!/^https?:\/\//i.test(webhookUrl)) {
+      setError('推送地址需要以 http:// 或 https:// 开头。');
+      return;
+    }
+    setTestingWebhook(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await localFetch<AlertTestResponse>('/api/local/alerts/test', {
+        method: 'POST',
+        body: JSON.stringify({ webhookUrl, webhookFormat: alertDraft.webhookFormat }),
+      });
+      if (res.ok) setNotice('测试推送发出去了。');
+      else setError(`测试推送失败：${res.error ?? '服务返回异常'}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '发送测试推送失败');
+    } finally {
+      setTestingWebhook(false);
+    }
+  };
+
+  const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+    event.preventDefault();
+    const index = TAB_ORDER.indexOf(tab);
+    const delta = event.key === 'ArrowRight' ? 1 : -1;
+    const next = TAB_ORDER[(index + delta + TAB_ORDER.length) % TAB_ORDER.length] ?? 'cabinet';
+    setTab(next);
+    tabRefs.current[next]?.focus();
+  };
+
+  const summary = collection?.summary;
+  const collectionItems = collection?.items ?? [];
+  const statusLoading = status === null && !error;
+  const needVerify = Boolean(
+    status?.halted ||
+      status?.sessionState === 'NEED_VERIFY' ||
+      status?.session?.state === 'NEED_VERIFY',
+  );
+  const notificationPermissionLabel =
+    notificationPermission === 'unsupported'
+      ? '当前环境不支持'
+      : notificationPermission === 'granted'
+        ? '已授权'
+        : notificationPermission === 'denied'
+          ? '已被浏览器拒绝'
+          : '尚未授权';
+
+  if (!localHost) {
+    return (
+      <div className="workbench-page">
+        <div className="workbench-cloud-notice">
+          <span className="section-kicker">
+            <HardDrive size={14} /> 开源桌面端
+          </span>
+          <h1>本地工作台</h1>
+          <p>
+            拼多多登录信息、个人券包和本地价格库都<strong>只留在你自己的电脑上</strong>，所以本地工作台只在
+            Windows / Linux 开源桌面端里运行（<code>127.0.0.1</code>）。公开网页不保存任何账号数据。
+          </p>
+          <div className="workbench-pillars">
+            <div>
+              <strong>
+                <Boxes size={16} /> 卡带收藏、回血和 3D 展台
+              </strong>
+              <p>
+                记下购入价、渠道和版本，随时看二手能回多少、玩下来花多少，还能生成一张卡带战报图。
+              </p>
+            </div>
+            <div>
+              <strong>
+                <BellRing size={16} /> 降价提醒和消息推送
+              </strong>
+              <p>
+                心愿单到了目标价，会弹浏览器通知，也能推到 Bark、飞书、钉钉或自己的推送地址。
+              </p>
+            </div>
+            <div>
+              <strong>
+                <ShieldCheck size={16} /> 自己的券包和三个底线
+              </strong>
+              <p>
+                拿自己的百亿消费券、签到券算算「我的到手参考价」。不付款、不下单，登录信息只留本机，遇到验证就停。
+              </p>
+            </div>
+          </div>
+          <pre className="workbench-cmd">pnpm desktop -- --sync --open</pre>
+          <div className="hero-actions">
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => void handleCopyDesktopCommand()}
+            >
+              <Copy size={16} /> {copyHint === 'copied' ? '已复制启动命令' : '复制 pnpm desktop 命令'}
+            </button>
+            <Link to="/coupon-guide" className="button button-ghost">
+              查看领券指南
+            </Link>
+            <Link to="/catalog" className="button button-ghost">
+              逛逛全部卡带
+            </Link>
+            <a
+              href="https://github.com/alei37/cardradar-client"
+              target="_blank"
+              rel="noreferrer noopener"
+              className="button button-ghost"
+            >
+              查看开源桌面端源码
+            </a>
+          </div>
+          {copyHint === 'failed' && (
+            <p className="wb-note" role="alert">
+              复制失败，请手动选择上方命令复制。
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!token) {
+    return (
+      <div className="workbench-page">
+        <div className="workbench-cloud-notice">
+          <span className="section-kicker">
+            <Lock size={14} /> 本机解锁
+          </span>
+          <h1>输入本机一次性解锁码</h1>
+          <p>
+            用 <code>pnpm desktop</code> 启动后，打开终端里打印的完整链接，或者把一次性解锁码粘到下面：
+          </p>
+          {authMessage && (
+            <div className="workbench-banner is-err" role="alert">
+              <AlertTriangle size={16} /> {authMessage}
+            </div>
+          )}
+          <div className="workbench-token-form">
+            <label htmlFor="wb-token-input" className="wb-sr-only">
+              本机一次性解锁码
+            </label>
+            <input
+              id="wb-token-input"
+              type="password"
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              placeholder="粘贴启动时打印的解锁码"
+              aria-label="本机一次性解锁码"
+              autoComplete="off"
+            />
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => {
+                const cleaned = tokenInput.trim();
+                if (!cleaned) return;
+                sessionStorage.setItem(TOKEN_STORAGE_KEY, cleaned);
+                setToken(cleaned);
+                setTokenInput('');
+                setAuthMessage('');
+              }}
+            >
+              解锁本地工作台
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const pddSessionState: QrSessionState =
+    qrSession?.state ?? (status?.session.state as QrSessionState | undefined) ?? 'IDLE';
+  const pddAccountLabel = qrSession?.accountLabel ?? status?.session.accountLabel ?? null;
+  const pddLoggedIn = pddSessionState === 'LOGGED_IN';
+  const pddNeedVerify = pddSessionState === 'NEED_VERIFY';
+  const qrImage = qrSession?.qrImage ?? '';
+  const qrShowImage = qrImage.startsWith('data:image/');
+  const qrSecondsLeft = qrSession
+    ? Math.max(0, Math.ceil((Date.parse(qrSession.expiresAt) - qrNow) / 1000))
+    : 0;
+
+  return (
+    <div className="workbench-page">
+      <header className="workbench-header">
+        <div>
+          <span className="section-kicker">
+            <HardDrive size={14} /> 本地工作台 · 仅限本机
+          </span>
+          <h1>我的卡带收藏和查价工具</h1>
+          <p>
+            数据文件：<code>{status?.dbPath ?? '~/.cardradar/cardradar.db'}</code> · 收藏 / 心愿单 /
+            券包只存在 <code>{status?.dataDir ?? '~/.cardradar'}</code> · 只在本机{' '}
+            <code>127.0.0.1</code> 上运行 · 本机备份只有收藏 / 心愿单 / 券包，不含解锁码或登录信息
+          </p>
+        </div>
+        <div className="wb-btn-row">
+          <input
+            ref={backupInputRef}
+            type="file"
+            accept="application/json,.json"
+            className="wb-sr-only"
+            aria-label="选择本机备份文件"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (file) void handleImportBackupFile(file);
+            }}
+          />
+          <button
+            type="button"
+            className="button button-ghost"
+            disabled={backupBusy !== null}
+            onClick={() => backupInputRef.current?.click()}
+          >
+            <Upload size={16} /> {backupBusy === 'import' ? '正在导入…' : '导入备份'}
+          </button>
+          <button
+            type="button"
+            className="button button-ghost"
+            disabled={backupBusy !== null}
+            onClick={() => void handleExportBackup()}
+          >
+            <Download size={16} /> {backupBusy === 'export' ? '正在导出…' : '导出备份'}
+          </button>
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={syncing}
+            onClick={() => void handleSyncCloud()}
+          >
+            <RefreshCw size={16} className={cx(syncing && 'spin')} />
+            {syncing ? '正在同步最新报价…' : '同步最新报价'}
+          </button>
+        </div>
+      </header>
+
+      {notice && (
+        <div className="workbench-banner is-ok" role="status">
+          {notice}
+        </div>
+      )}
+      {error && (
+        <div className="workbench-banner is-err" role="alert">
+          {error}
+        </div>
+      )}
+      {needVerify && (
+        <div className="workbench-banner is-err" role="alert">
+          <AlertTriangle size={16} /> 拼多多弹出安全验证，自动查价已暂停。手动完成验证后会继续；这期间不会发提醒，也不会拿公开价凑数。
+        </div>
+      )}
+
+      <section className="workbench-stats-grid" aria-label="本地工作台概览">
+        <div className="wb-stat-card">
+          <span>收录卡带</span>
+          <strong>{statusLoading ? '—' : (status?.stats.games ?? 0)}</strong>
+        </div>
+        <div className="wb-stat-card">
+          <span>在售报价</span>
+          <strong>{statusLoading ? '—' : (status?.stats.listings ?? 0)}</strong>
+        </div>
+        <div className="wb-stat-card">
+          <span>可用券</span>
+          <strong>{statusLoading ? '—' : (status?.walletCount ?? 0)}</strong>
+        </div>
+        <div className="wb-stat-card">
+          <span>收藏柜在手</span>
+          <strong>{statusLoading ? '—' : (summary?.totalOwned ?? status?.collectionCount ?? 0)}</strong>
+        </div>
+        <div className="wb-stat-card">
+          <span>心愿单命中</span>
+          <strong>
+            {statusLoading ? '—' : (status?.alertHitsCount ?? wishlist.filter((item) => item.hitTarget).length)}
+          </strong>
+        </div>
+        <div className="wb-stat-card">
+          <span>上次同步报价</span>
+          <strong>
+            {statusLoading
+              ? '—'
+              : status?.syncMeta.lastSyncedAt
+                ? relativeTime(status.syncMeta.lastSyncedAt)
+                : '尚未同步'}
+          </strong>
+        </div>
+      </section>
+
+      <div className="wb-tabs" role="tablist" aria-label="本地工作台功能">
+        <button
+          type="button"
+          id="wb-tab-cabinet"
+          ref={(node) => {
+            tabRefs.current.cabinet = node;
+          }}
+          role="tab"
+          aria-selected={tab === 'cabinet'}
+          aria-controls="wb-panel-cabinet"
+          tabIndex={tab === 'cabinet' ? 0 : -1}
+          className={cx('wb-tab', tab === 'cabinet' && 'is-active')}
+          onClick={() => setTab('cabinet')}
+          onKeyDown={handleTabKeyDown}
+        >
+          <Boxes size={16} /> 卡带收藏与回血
+          <span className="wb-tab-count">{statusLoading ? '—' : (summary?.totalOwned ?? 0)}</span>
+        </button>
+        <button
+          type="button"
+          id="wb-tab-sentinel"
+          ref={(node) => {
+            tabRefs.current.sentinel = node;
+          }}
+          role="tab"
+          aria-selected={tab === 'sentinel'}
+          aria-controls="wb-panel-sentinel"
+          tabIndex={tab === 'sentinel' ? 0 : -1}
+          className={cx('wb-tab', tab === 'sentinel' && 'is-active')}
+          onClick={() => setTab('sentinel')}
+          onKeyDown={handleTabKeyDown}
+        >
+          <BellRing size={16} /> 降价提醒
+          <span className="wb-tab-count">{statusLoading ? '—' : wishlist.length}</span>
+        </button>
+        <button
+          type="button"
+          id="wb-tab-wallet"
+          ref={(node) => {
+            tabRefs.current.wallet = node;
+          }}
+          role="tab"
+          aria-selected={tab === 'wallet'}
+          aria-controls="wb-panel-wallet"
+          tabIndex={tab === 'wallet' ? 0 : -1}
+          className={cx('wb-tab', tab === 'wallet' && 'is-active')}
+          onClick={() => setTab('wallet')}
+          onKeyDown={handleTabKeyDown}
+        >
+          <Ticket size={16} /> 券包算价
+          <span className="wb-tab-count">{statusLoading ? '—' : (wallet?.items.length ?? 0)}</span>
+        </button>
+      </div>
+
+      {tab === 'cabinet' && (
+        <div
+          className="wb-tabpanel"
+          id="wb-panel-cabinet"
+          role="tabpanel"
+          aria-labelledby="wb-tab-cabinet"
+        >
+          <section className="wb-kpi-grid" aria-label="收藏账本核心指标">
+            <div className="wb-kpi-card">
+              <span>在手卡带数</span>
+              <strong>
+                {statusLoading ? (
+                  '—'
+                ) : (
+                  <>
+                    {summary?.totalOwned ?? 0}
+                    <small> 张</small>
+                  </>
+                )}
+              </strong>
+              <em>
+                共 {summary?.totalEntries ?? 0} 条记录 · 已售 {summary?.totalSold ?? 0}
+              </em>
+            </div>
+            <div className="wb-kpi-card">
+              <span>累计投入</span>
+              <strong>{statusLoading ? '—' : formatYuan(summary?.totalInvested)}</strong>
+              <em>所有录入卡带的购入价合计</em>
+            </div>
+            <div className="wb-kpi-card">
+              <span>现在值多少（含已卖出的）</span>
+              <strong>{statusLoading ? '—' : formatYuan(summary?.totalResaleValue)}</strong>
+              <em>按本地市场价和卡带形态估算</em>
+            </div>
+            <div className="wb-kpi-card">
+              <span>已回血</span>
+              <strong>{statusLoading ? '—' : formatYuan(summary?.totalRealizedReturn)}</strong>
+              <em>已售出卡带的实际回款</em>
+            </div>
+            <div className="wb-kpi-card">
+              <span>平均每张净玩成本</span>
+              <strong>{statusLoading ? '—' : formatYuan(summary?.avgNetPlayCost)}</strong>
+              <em>购入价 − 预估回血 / 实际回款</em>
+            </div>
+            <div className={cx('wb-kpi-card', (summary?.keyCardCount ?? 0) > 0 && 'is-warn')}>
+              <span>钥匙卡数量</span>
+              <strong>
+                {statusLoading ? (
+                  '—'
+                ) : (
+                  <>
+                    {summary?.keyCardCount ?? 0}
+                    <small> 张</small>
+                  </>
+                )}
+              </strong>
+              <em>钥匙卡二手大概只值 55%</em>
+            </div>
+          </section>
+
+          <div className="cabinet-layout">
+            <section className="wb-card cabinet-stage-card">
+              <div className="wb-card-head">
+                <h2>
+                  <Boxes size={18} /> 卡带收藏柜
+                </h2>
+                <span className="cabinet-stage-tag">
+                  {activeEntry ? `正在展示：${activeEntry.titleZh}` : '先看看目录 · 还没录入卡带'}
+                </span>
+              </div>
+              {activeCabinetGame ? (
+                <StageCard
+                  game={activeCabinetGame}
+                  variant="detail"
+                  activeCardType={activeEntry?.cardType}
+                />
+              ) : (
+                <p className="wb-empty">本地还没有卡带数据，点上面的「同步最新报价」。</p>
+              )}
+              {activeEntry ? (
+                <div className="cabinet-stage-info">
+                  <div className="cabinet-info-row">
+                    <span>
+                      购入价 <b>{formatYuan(activeEntry.purchasePrice)}</b>
+                    </span>
+                    <span>
+                      当前市场 <b>{formatYuan(activeEntry.currentMarketPrice)}</b>{' '}
+                      <small>（{MARKET_SOURCE_LABELS[activeEntry.marketSource]}）</small>
+                    </span>
+                    <span>
+                      {activeEntry.status === 'sold' ? '实际回血' : '预估回血'}{' '}
+                      <b>
+                        {formatYuan(
+                          activeEntry.status === 'sold'
+                            ? activeEntry.soldPrice
+                            : activeEntry.estimatedResaleValue,
+                        )}
+                      </b>
+                    </span>
+                    <span>
+                      净玩成本 <b>{formatYuan(activeEntry.netPlayCost)}</b>
+                    </span>
+                  </div>
+                  {activeEntry.keyCardWarning && (
+                    <p className="cabinet-callout is-warn">
+                      <AlertTriangle size={15} />
+                      <span>
+                        钥匙卡第一次玩要先联网下载完整内容，二手卖价也比完整实体卡低不少（这里按约 55% 估算）。
+                      </span>
+                    </p>
+                  )}
+                  {activeEntry.ns2UpgradeHint && (
+                    <p className="cabinet-callout is-hint">
+                      <SparkleHintIcon />
+                      <span>NS2 升级提示：{activeEntry.ns2UpgradeHint}</span>
+                    </p>
+                  )}
+                  <div className="cabinet-compare">
+                    <h3>实体卡带与 eShop 数字版对比</h3>
+                    <div className="cabinet-compare-grid">
+                      <div>
+                        <span>港服数字版</span>
+                        <strong>{formatYuan(activeEntry.eshopHkCny)}</strong>
+                      </div>
+                      <div>
+                        <span>数字版最低区</span>
+                        <strong>{formatYuan(activeEntry.eshopLowestCny)}</strong>
+                      </div>
+                      <div>
+                        <span>实体净玩成本</span>
+                        <strong>{formatYuan(activeEntry.netPlayCost)}</strong>
+                      </div>
+                    </div>
+                    <small>
+                      数字版按当时的汇率估算，只方便比较各区价格；实体净玩成本 = 购入价 −
+                      预估回血或实际回款。
+                    </small>
+                  </div>
+                </div>
+              ) : (
+                <p className="wb-empty">
+                  还没录入卡带，展台先放着目录里的「{activeCabinetGame?.titleZh ?? '第一款卡带'}」。在右边
+                  填一张，就能换成你自己的收藏。
+                </p>
+              )}
+            </section>
+
+            <section className="wb-card cabinet-form-card">
+              <div className="wb-card-head">
+                <h2>
+                  <Plus size={18} /> 录入卡带
+                </h2>
+                <span className="wb-head-note">仅保存到本机</span>
+              </div>
+              <form
+                className="cabinet-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleAddCollectionEntry();
+                }}
+              >
+                <label className="wb-field wb-field-wide">
+                  <span>卡带</span>
+                  <select
+                    value={entryForm.slug}
+                    onChange={(event) => handleEntryFormSlugChange(event.target.value)}
+                  >
+                    {sortedGames.map((game) => (
+                      <option key={game.slug} value={game.slug}>
+                        {game.titleZh}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="wb-field">
+                  <span>购入价（元）</span>
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min={0}
+                    max={10000}
+                    step="0.01"
+                    required
+                    value={entryForm.purchasePrice}
+                    onChange={(event) =>
+                      setEntryForm((prev) => ({ ...prev, purchasePrice: event.target.value }))
+                    }
+                    placeholder="如 219"
+                  />
+                </label>
+                <label className="wb-field">
+                  <span>购入日期</span>
+                  <input
+                    type="date"
+                    value={entryForm.purchaseDate}
+                    onChange={(event) =>
+                      setEntryForm((prev) => ({ ...prev, purchaseDate: event.target.value }))
+                    }
+                  />
+                </label>
+                <label className="wb-field">
+                  <span>版本</span>
+                  <input
+                    list="wb-region-options"
+                    value={entryForm.region}
+                    maxLength={40}
+                    onChange={(event) =>
+                      setEntryForm((prev) => ({ ...prev, region: event.target.value }))
+                    }
+                  />
+                  <datalist id="wb-region-options">
+                    {REGION_OPTIONS.map((region) => (
+                      <option key={region} value={region} />
+                    ))}
+                  </datalist>
+                </label>
+                <label className="wb-field">
+                  <span>卡带形态</span>
+                  <select
+                    value={entryForm.cardType}
+                    onChange={(event) =>
+                      setEntryForm((prev) => ({
+                        ...prev,
+                        cardType: event.target.value as CardType,
+                      }))
+                    }
+                  >
+                    {CARD_TYPE_OPTIONS.map((cardType) => (
+                      <option key={cardType} value={cardType}>
+                        {cardTypeLabel(cardType)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="wb-field">
+                  <span>购入渠道</span>
+                  <input
+                    list="wb-channel-options"
+                    value={entryForm.channel}
+                    maxLength={80}
+                    onChange={(event) =>
+                      setEntryForm((prev) => ({ ...prev, channel: event.target.value }))
+                    }
+                  />
+                  <datalist id="wb-channel-options">
+                    {CHANNEL_OPTIONS.map((channel) => (
+                      <option key={channel} value={channel} />
+                    ))}
+                  </datalist>
+                </label>
+                <label className="wb-field">
+                  <span>状态</span>
+                  <select
+                    value={entryForm.status}
+                    onChange={(event) =>
+                      setEntryForm((prev) => ({
+                        ...prev,
+                        status: event.target.value as CollectionStatus,
+                      }))
+                    }
+                  >
+                    {STATUS_OPTIONS.map((status) => (
+                      <option key={status} value={status}>
+                        {COLLECTION_STATUS_LABELS[status]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {entryForm.status === 'sold' && (
+                  <label className="wb-field wb-field-wide">
+                    <span>回血金额（元，选填）</span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min={0}
+                      max={10000}
+                      step="0.01"
+                      value={entryForm.soldPrice}
+                      onChange={(event) =>
+                        setEntryForm((prev) => ({ ...prev, soldPrice: event.target.value }))
+                      }
+                      placeholder="如 180"
+                    />
+                  </label>
+                )}
+                <label className="wb-field wb-field-wide">
+                  <span>备注（选填）</span>
+                  <input
+                    value={entryForm.note}
+                    maxLength={240}
+                    onChange={(event) =>
+                      setEntryForm((prev) => ({ ...prev, note: event.target.value }))
+                    }
+                    placeholder="如：带特典 / 港版中文"
+                  />
+                </label>
+                <div className="cabinet-form-actions wb-field-wide">
+                  <button type="submit" className="button button-primary">
+                    <Plus size={16} /> 存入收藏柜
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-ghost"
+                    onClick={() => setEntryForm(emptyCollectionForm(sortedGames[0]?.slug ?? ''))}
+                  >
+                    清空表单
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+
+          <section className="wb-card cabinet-list-card">
+            <div className="wb-card-head">
+              <h2>
+                <Boxes size={18} /> 我的卡带收藏（{collectionItems.length}）
+              </h2>
+              <div className="wb-btn-row">
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  onClick={() => void handleExportCollection()}
+                >
+                  <Download size={16} /> 导出收藏
+                </button>
+                <CollectionShareButton
+                  items={collectionItems}
+                  summary={
+                    summary ?? {
+                      totalOwned: 0,
+                      totalInvested: 0,
+                      totalResaleValue: 0,
+                      totalRealizedReturn: 0,
+                      avgNetPlayCost: null,
+                    }
+                  }
+                  disabled={!collection}
+                />
+              </div>
+            </div>
+            {collectionItems.length > 0 ? (
+              <div className="cabinet-list" role="list">
+                {collectionItems.map((entry) => {
+                  const isActive = activeEntry?.id === entry.id;
+                  const pendingSold = soldEditor?.entryId === entry.id;
+                  const pendingDelete = deleteConfirmId === entry.id;
+                  return (
+                    <article
+                      key={entry.id}
+                      role="listitem"
+                      className={cx(
+                        'cabinet-item',
+                        isActive && 'is-active',
+                        entry.keyCardWarning && 'is-keycard',
+                      )}
+                    >
+                      <button
+                        type="button"
+                        className="cabinet-item-preview"
+                        onClick={() => setActiveEntryId(entry.id)}
+                        aria-pressed={isActive}
+                        aria-label={`在 3D 展台预览「${entry.titleZh}」`}
+                        title="在 3D 展台预览"
+                      >
+                        {entry.cover ? (
+                          <img src={mediaUrl(entry.cover ?? undefined)} alt="" loading="lazy" />
+                        ) : (
+                          <Boxes size={22} />
+                        )}
+                      </button>
+                      <div className="cabinet-item-main">
+                        <div className="cabinet-item-title-row">
+                          <button
+                            type="button"
+                            className="cabinet-title-button"
+                            onClick={() => setActiveEntryId(entry.id)}
+                          >
+                            <strong>{entry.titleZh}</strong>
+                          </button>
+                          {entry.keyCardWarning && <span className="wb-badge is-keycard">钥匙卡</span>}
+                          <span className={cx('wb-status-badge', `is-${entry.status}`)}>
+                            {COLLECTION_STATUS_LABELS[entry.status]}
+                          </span>
+                        </div>
+                        <div className="cabinet-item-meta">
+                          <span>{cardTypeShortLabel(entry.cardType)}</span>
+                          <span>{entry.region}</span>
+                          <span>{entry.channel}</span>
+                          <span>{entry.purchaseDate}</span>
+                        </div>
+                        <div className="cabinet-item-nums">
+                          <span>
+                            购入 <b>{formatYuan(entry.purchasePrice)}</b>
+                          </span>
+                          <span>
+                            {entry.status === 'sold' ? '实际回血' : '预估回血'}{' '}
+                            <b>
+                              {formatYuan(
+                                entry.status === 'sold' ? entry.soldPrice : entry.estimatedResaleValue,
+                              )}
+                            </b>
+                          </span>
+                          <span>
+                            净玩成本 <b>{formatYuan(entry.netPlayCost)}</b>
+                          </span>
+                        </div>
+                      </div>
+                      <div className="cabinet-item-actions">
+                        <label className="wb-status-select">
+                          <span className="wb-sr-only">修改状态</span>
+                          <select
+                            aria-label={`修改「${entry.titleZh}」的状态`}
+                            value={pendingSold ? 'sold' : entry.status}
+                            onChange={(event) =>
+                              void handleCollectionStatusChange(
+                                entry,
+                                event.target.value as CollectionStatus,
+                              )
+                            }
+                          >
+                            {STATUS_OPTIONS.map((status) => (
+                              <option key={status} value={status}>
+                                {COLLECTION_STATUS_LABELS[status]}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        {pendingSold && soldEditor && (
+                          <div className="wb-btn-row">
+                            <label className="wb-field">
+                              <span>回血金额（元）</span>
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                min={0}
+                                max={10000}
+                                step="0.01"
+                                value={soldEditor.value}
+                                onChange={(event) =>
+                                  setSoldEditor((prev) =>
+                                    prev?.entryId === entry.id
+                                      ? { ...prev, value: event.target.value }
+                                      : prev,
+                                  )
+                                }
+                                autoFocus
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="button button-primary"
+                              onClick={() => void handleConfirmSold(entry)}
+                            >
+                              确认售出
+                            </button>
+                            <button
+                              type="button"
+                              className="button button-ghost"
+                              onClick={() => setSoldEditor(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        )}
+                        {pendingDelete ? (
+                          <div className="wb-btn-row">
+                            <button
+                              type="button"
+                              className="button button-primary"
+                              onClick={() => void handleDeleteCollectionEntry(entry)}
+                            >
+                              确认删除
+                            </button>
+                            <button
+                              type="button"
+                              className="button button-ghost"
+                              onClick={() => setDeleteConfirmId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label={`删除收藏「${entry.titleZh}」`}
+                            title="删除收藏"
+                            onClick={() => {
+                              setSoldEditor(null);
+                              setDeleteConfirmId(entry.id);
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="wb-empty">
+                收藏柜还空着。在上面选张卡带、填上购入价，就能开始记回血、看 3D 展台和生成卡带战报图。
+              </p>
+            )}
+          </section>
+        </div>
+      )}
+
+      {tab === 'sentinel' && (
+        <div
+          className="wb-tabpanel"
+          id="wb-panel-sentinel"
+          role="tabpanel"
+          aria-labelledby="wb-tab-sentinel"
+        >
+          <section className="wb-card">
+            <div className="wb-card-head">
+              <h2>
+                <Heart size={18} /> 心愿单降价提醒
+              </h2>
+              <div className="wb-btn-row">
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={checkingAlerts}
+                  onClick={() => void runAlertCheck()}
+                >
+                  <BellRing size={16} className={cx(checkingAlerts && 'spin')} />
+                  {checkingAlerts ? '正在查价…' : '现在查一次'}
+                </button>
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  disabled={checkingAlerts}
+                  onClick={() => void runAlertCheck({ force: true })}
+                >
+                  <BellRing size={16} /> 重新推一次提醒
+                </button>
+              </div>
+            </div>
+            <p className="wb-note">
+              自动查价：
+              {status?.scheduler.enabled
+                ? `已启用，每 ${Math.max(1, Math.round(status.scheduler.intervalMs / 60_000))} 分钟检查一次`
+                : '没开后台定时（本地工作台开着时按上面的间隔查）'}
+              {' · '}上次检查：
+              {status?.scheduler.lastCheckedAt ? relativeTime(status.scheduler.lastCheckedAt) : '尚未检查'}
+              {status?.scheduler.lastError ? ` · 最近错误：${status.scheduler.lastError}` : ''}
+              <br />
+              上次推送：
+              {status?.lastDelivery
+                ? `${status.lastDelivery.ok ? '成功' : '失败'}（${relativeTime(status.lastDelivery.at)}）${
+                    status.lastDelivery.error ? ` · ${status.lastDelivery.error}` : ''
+                  }`
+                : '还没有'}
+            </p>
+            <div className="wb-wish-add">
+              <select
+                aria-label="选择心愿单卡带"
+                value={wishSlug}
+                onChange={(e) => setWishSlug(e.target.value)}
+              >
+                {sortedGames.map((game) => (
+                  <option key={game.slug} value={game.slug}>
+                    {game.titleZh}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min="20"
+                max="2000"
+                value={wishTarget}
+                onChange={(e) => setWishTarget(e.target.value)}
+                aria-label="目标价（元）"
+              />
+              <button type="button" className="button button-primary" onClick={() => void handleAddWishlist()}>
+                加入监控
+              </button>
+            </div>
+            {wishlist.length > 0 ? (
+              <ul className="wb-wish-list">
+                {wishlist.map((row) => (
+                  <li key={row.slug} className={cx(row.hitTarget && 'is-hit')}>
+                    <Link to={`/games/${row.slug}`}>
+                      <strong>{row.titleZh}</strong>
+                    </Link>
+                    <span>目标 ≤ {formatYuan(row.targetPrice)}</span>
+                    <span>公开价 {formatYuan(row.publicFinalPrice)}</span>
+                    <span>我的到手参考价 {formatYuan(row.personalizedPrice)}</span>
+                    {row.hitTarget && <em className="wb-hit-badge">已达目标价</em>}
+                    {row.haltedReason === 'session_need_verify' && (
+                      <em className="wb-hit-badge">验证暂停</em>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label="移除心愿单"
+                      onClick={() => void handleRemoveWishlist(row.slug)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="wb-empty">心愿单还是空的，选张卡带，填个你能接受的价格。</p>
+            )}
+          </section>
+
+          <section className="wb-card">
+            <div className="wb-card-head">
+              <h2>
+                <BellRing size={18} /> 提醒和分享设置
+              </h2>
+              <span className="wb-head-note">设置只保存在本机 ~/.cardradar/alerts.json</span>
+            </div>
+            <form
+              className="wb-alert-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSaveAlertConfig();
+              }}
+            >
+              <div className="wb-config-grid">
+                <label className="wb-check wb-field-wide">
+                  <input
+                    type="checkbox"
+                    checked={alertDraft?.desktopNotifications ?? false}
+                    onChange={(event) =>
+                      setAlertDraft((prev) =>
+                        prev ? { ...prev, desktopNotifications: event.target.checked } : prev,
+                      )
+                    }
+                  />
+                  <span>
+                    <strong>浏览器桌面通知</strong>
+                    <small>到了目标价就弹浏览器通知，需要先允许通知。</small>
+                  </span>
+                </label>
+                <label className="wb-field">
+                  <span>多久查一次（5–1440 分钟）</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    step={1}
+                    value={alertDraft?.checkIntervalMinutes ?? 30}
+                    onChange={(event) =>
+                      setAlertDraft((prev) =>
+                        prev
+                          ? { ...prev, checkIntervalMinutes: Number(event.target.value) || 5 }
+                          : prev,
+                      )
+                    }
+                  />
+                </label>
+                <label className="wb-field">
+                  <span>推送格式</span>
+                  <select
+                    value={alertDraft?.webhookFormat ?? 'generic'}
+                    onChange={(event) =>
+                      setAlertDraft((prev) =>
+                        prev
+                          ? { ...prev, webhookFormat: event.target.value as AlertWebhookFormat }
+                          : prev,
+                      )
+                    }
+                  >
+                    {WEBHOOK_FORMAT_OPTIONS.map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="wb-field wb-field-wide">
+                  <span>推送地址（选填）</span>
+                  <input
+                    type="url"
+                    inputMode="url"
+                    placeholder="https://…（Bark / 飞书 / 钉钉 / 通用格式）"
+                    value={alertDraft?.webhookUrl ?? ''}
+                    onChange={(event) =>
+                      setAlertDraft((prev) =>
+                        prev ? { ...prev, webhookUrl: event.target.value } : prev,
+                      )
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="wb-permission-row">
+                <span>
+                  浏览器通知权限：<b>{notificationPermissionLabel}</b>
+                  {notificationPermission === 'denied' && '（需在浏览器站点设置中重新允许）'}
+                </span>
+                {notificationPermission !== 'granted' && notificationPermission !== 'unsupported' && (
+                  <button
+                    type="button"
+                    className="button button-ghost"
+                    onClick={() => void requestNotificationPermission()}
+                  >
+                    <Bell size={15} /> 授权浏览器通知
+                  </button>
+                )}
+              </div>
+
+              <p className="wb-note">
+                本地工作台开着时会按上面的间隔自动查价（切到别的标签页就暂停）。推送只带公开价格和心愿单目标价，不会带上解锁码、登录信息或账号名。也可以随时点「现在查一次」。
+              </p>
+
+              <div className="wb-btn-row">
+                <button
+                  type="submit"
+                  className="button button-primary"
+                  disabled={!alertDraft || savingAlertConfig}
+                >
+                  <Save size={16} /> {savingAlertConfig ? '正在保存…' : '保存提醒设置'}
+                </button>
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  disabled={!alertDraft || testingWebhook}
+                  onClick={() => void handleTestWebhook()}
+                >
+                  <BellRing size={16} /> {testingWebhook ? '正在发送测试…' : '发送测试推送'}
+                </button>
+              </div>
+
+              <div className="wb-anonymous-box">
+                <label className="wb-check">
+                  <input
+                    type="checkbox"
+                    checked={alertDraft?.anonymousShareOptIn ?? false}
+                    onChange={(event) =>
+                      setAlertDraft((prev) =>
+                        prev ? { ...prev, anonymousShareOptIn: event.target.checked } : prev,
+                      )
+                    }
+                  />
+                  <span>
+                    <strong>匿名分享报价（默认关闭）</strong>
+                    <small>
+                      开启后只上传游戏、价格、来源和时间这些公开信息，不会带上登录信息或账号名。
+                    </small>
+                  </span>
+                </label>
+                <span className="wb-anon-count">
+                  本机已分享 <b>{alertConfig?.anonymousShareCount ?? 0}</b> 条匿名报价
+                </span>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {tab === 'wallet' && (
+        <div
+          className="wb-tabpanel"
+          id="wb-panel-wallet"
+          role="tabpanel"
+          aria-labelledby="wb-tab-wallet"
+        >
+          <p className="wb-callout">
+            <Ticket size={16} />
+            <strong>领券提醒：</strong>
+            网页上能领的券可以记进本机券包，随时算算能省多少；App 专属的大额券还是要去手机拼多多领。
+            <Link to="/coupon-guide" className="text-link">
+              查看领券指南
+            </Link>
+          </p>
+          <section className="wb-card wb-pdd-panel">
+            <div className="wb-card-head">
+              <h2>
+                <Lock size={18} /> 拼多多扫码登录与免费领券
+              </h2>
+              <span className="wb-head-note">登录和领券都只在本机跑</span>
+            </div>
+
+            {pddNeedVerify ? (
+              <div className="wb-pdd-verify" role="alert">
+                <AlertTriangle size={20} />
+                <div>
+                  <strong>拼多多弹出安全验证，已自动停手。</strong>
+                  <p>请先在拼多多里完成验证，再点下方恢复。</p>
+                </div>
+              </div>
+            ) : null}
+
+            {pddNeedVerify ? (
+              <div className="wb-btn-row">
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={qrBusy}
+                  onClick={() => void handleResumeVerify()}
+                >
+                  {qrBusy ? '正在恢复…' : '我已验证，继续'}
+                </button>
+              </div>
+            ) : pddLoggedIn ? (
+              <>
+                <div className="wb-pdd-account">
+                  <div>
+                    <span className="wb-pdd-account-label">已登录</span>
+                    <strong>{pddAccountLabel ?? '本机账号'}</strong>
+                  </div>
+                  <div className="wb-btn-row">
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      disabled={pddSyncBusy}
+                      onClick={() => void handleSyncPddWallet()}
+                    >
+                      <RefreshCw size={16} className={cx(pddSyncBusy && 'spin')} />
+                      {pddSyncBusy ? '正在同步券包…' : '同步我的券包'}
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-ghost"
+                      disabled={qrBusy}
+                      onClick={() => void handleLogoutPdd()}
+                    >
+                      退出登录
+                    </button>
+                  </div>
+                </div>
+                <p className="wb-pdd-note">
+                  点「同步我的券包」会把拼多多里现在能用的券拉到本机，下面的到手参考价会跟着重新算。
+                </p>
+
+                <div className="wb-claim-panel">
+                  <div className="wb-card-head">
+                    <h3>低频自动领免费券</h3>
+                    <span className="wb-head-note">
+                      {claimRemainingQuota != null && claimDailyLimit != null
+                        ? `今天还能领 ${claimRemainingQuota} / ${claimDailyLimit} 次`
+                        : '一天不会领太多次'}
+                    </span>
+                  </div>
+                  <div className="wb-claim-entries" role="group" aria-label="选择要去的领券入口">
+                    {CLAIM_ENTRY_OPTIONS.map((option) => (
+                      <label key={option.value} className="wb-check">
+                        <input
+                          type="checkbox"
+                          checked={claimEntries.includes(option.value)}
+                          onChange={(event) =>
+                            setClaimEntries((prev) =>
+                              event.target.checked
+                                ? [...prev, option.value]
+                                : prev.filter((entry) => entry !== option.value),
+                            )
+                          }
+                        />
+                        <span>{option.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="wb-claim-hint">
+                    只点免费领券按钮，不碰积分兑换和下单支付，每步随机间隔几秒，遇到验证就停手。
+                  </p>
+                  {claimHalted ? (
+                    <p className="wb-claim-warn">拼多多那边还在验证，先去验证完再继续。</p>
+                  ) : null}
+                  {claimError ? (
+                    <p className="wb-claim-error" role="alert">
+                      {claimError}
+                    </p>
+                  ) : null}
+                  <div className="wb-btn-row">
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      disabled={
+                        claimBusy ||
+                        claimHalted ||
+                        claimEntries.length === 0 ||
+                        claimRemainingQuota === 0
+                      }
+                      onClick={() => void handleRunClaim()}
+                    >
+                      {claimBusy ? '正在领券…' : '开始领免费券'}
+                    </button>
+                    <span className="wb-claim-progress" aria-live="polite">
+                      {claimBusy
+                        ? claimMessage || '正在按顺序去领券，每步会隔几秒，先别关页面……'
+                        : claimMessage}
+                    </span>
+                  </div>
+
+                  <div className="wb-claim-history">
+                    <div className="wb-card-head">
+                      <h4>今日领券记录</h4>
+                      <span className="wb-head-note">
+                        {claimRemainingQuota != null
+                          ? `今天还剩 ${claimRemainingQuota} 次`
+                          : '今天还没开始领'}
+                        {claimRunning ? ' · 还有一轮在跑' : ''}
+                      </span>
+                    </div>
+                    {claimHistory.length > 0 ? (
+                      <ul className="wb-claim-log">
+                        {claimHistory.map((item, index) => (
+                          <li key={`${item.taskId}-${item.finishedAt}-${index}`}>
+                            <span className={cx('wb-claim-status', `is-${item.status}`)}>
+                              {CLAIM_RESULT_LABELS[item.status] ?? '有结果了'}
+                            </span>
+                            <div>
+                              <strong>{item.coupon?.title ?? item.message}</strong>
+                              <small>
+                                {item.coupon ? `${item.message} · ` : ''}
+                                {formatClock(item.finishedAt)}
+                              </small>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="wb-empty">
+                        今天还没领过。点上面的「开始领免费券」试试，有结果会记在这里。
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </>
+            ) : pddSessionState === 'QR_READY' || pddSessionState === 'SCANNING' ? (
+              <>
+                <div className="wb-qr-card">
+                  <div className="wb-qr-frame">
+                    {qrShowImage ? (
+                      <img src={qrImage} alt="拼多多登录二维码" />
+                    ) : (
+                      <span>二维码还没出来，点下面刷新再试一次。</span>
+                    )}
+                  </div>
+                  <div className="wb-qr-side">
+                    <strong>
+                      {pddSessionState === 'SCANNING'
+                        ? '已经扫到了，请在手机上点确认登录'
+                        : '打开拼多多 App 扫一扫'}
+                    </strong>
+                    <p>
+                      二维码还有 <b>{qrSecondsLeft}</b> 秒过期。
+                    </p>
+                    {qrSession?.message ? <p className="wb-head-note">{qrSession.message}</p> : null}
+                    <div className="wb-btn-row">
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        disabled={qrBusy}
+                        onClick={() => void handleStartQr()}
+                      >
+                        <RefreshCw size={16} className={cx(qrBusy && 'spin')} />
+                        {qrBusy ? '正在刷新…' : '刷新二维码'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="wb-pdd-note">
+                  {pddSessionState === 'EXPIRED'
+                    ? '二维码过期了，重新生成一个再扫。'
+                    : '还没登录拼多多。扫码登录后，可以把账号里现在能用的券同步进来，也能一键去领免费券。'}
+                </p>
+                <div className="wb-btn-row">
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    disabled={qrBusy}
+                    onClick={() => void handleStartQr()}
+                  >
+                    {qrBusy
+                      ? '正在生成…'
+                      : pddSessionState === 'EXPIRED'
+                        ? '重新生成登录二维码'
+                        : '生成登录二维码'}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {qrError ? (
+              <p className="wb-claim-error" role="alert">
+                {qrError}
+              </p>
+            ) : null}
+          </section>
+          <div className="workbench-grid">
+            <section className="wb-card">
+              <div className="wb-card-head">
+                <h2>
+                  <Ticket size={18} /> 我的券包（只存本机）
+                </h2>
+                <div className="wb-preset-row">
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('v3-300-50')])}
+                  >
+                    <Plus size={12} /> V3 满300-50
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('points-200-30')])}
+                  >
+                    <Plus size={12} /> 满200-30
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('subsidy-85')])}
+                  >
+                    <Plus size={12} /> 85折券
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('checkin-5')])}
+                  >
+                    <Plus size={12} /> 签到¥5
+                  </button>
+                </div>
+              </div>
+
+              <form
+                className="wb-alert-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleAddCustomCoupon();
+                }}
+              >
+                <div className="wb-card-head">
+                  <h3>自己加一张券</h3>
+                  <span className="wb-head-note">手动填写，只存进本机券包</span>
+                </div>
+                <div className="wb-config-grid">
+                  <label className="wb-field wb-field-wide">
+                    <span>券标题</span>
+                    <input
+                      value={couponForm.title}
+                      maxLength={120}
+                      onChange={(event) =>
+                        setCouponForm((prev) => ({ ...prev, title: event.target.value }))
+                      }
+                      placeholder="如：百亿补贴满300减50"
+                    />
+                  </label>
+                  <label className="wb-field">
+                    <span>券类型</span>
+                    <select
+                      value={couponForm.discountKind}
+                      onChange={(event) =>
+                        setCouponForm((prev) => ({
+                          ...prev,
+                          discountKind: event.target.value as CouponFormState['discountKind'],
+                        }))
+                      }
+                    >
+                      <option value="fixed_amount">满减</option>
+                      <option value="percent">折扣</option>
+                    </select>
+                  </label>
+                  <label className="wb-field">
+                    <span>使用门槛（元）</span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min={0}
+                      max={10000}
+                      step="0.01"
+                      value={couponForm.threshold}
+                      onChange={(event) =>
+                        setCouponForm((prev) => ({ ...prev, threshold: event.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="wb-field">
+                    <span>{couponForm.discountKind === 'percent' ? '折扣率（85 = 85折）' : '优惠金额（元）'}</span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min={0}
+                      max={couponForm.discountKind === 'percent' ? 100 : 10000}
+                      step="0.01"
+                      value={couponForm.discount}
+                      onChange={(event) =>
+                        setCouponForm((prev) => ({ ...prev, discount: event.target.value }))
+                      }
+                      placeholder={couponForm.discountKind === 'percent' ? '如 85' : '如 50'}
+                    />
+                  </label>
+                  <label className="wb-field">
+                    <span>有效期至（选填）</span>
+                    <input
+                      type="date"
+                      value={couponForm.expiryDate}
+                      onChange={(event) =>
+                        setCouponForm((prev) => ({ ...prev, expiryDate: event.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="wb-check wb-field-wide">
+                    <input
+                      type="checkbox"
+                      checked={couponForm.stackable}
+                      onChange={(event) =>
+                        setCouponForm((prev) => ({ ...prev, stackable: event.target.checked }))
+                      }
+                    />
+                    <span>
+                      <strong>可与其他券叠加</strong>
+                      <small>不勾选就当作不能和同类券一起用。</small>
+                    </span>
+                  </label>
+                </div>
+                <div className="wb-btn-row">
+                  <button type="submit" className="button button-primary">
+                    <Plus size={16} /> 加到券包
+                  </button>
+                </div>
+              </form>
+
+              {wallet && wallet.items.length > 0 ? (
+                <ul className="wb-coupon-list">
+                  {wallet.items.map((item) => {
+                    const expired =
+                      item.status === 'expired' ||
+                      (item.status === 'available' && Date.parse(item.validTo) < Date.now());
+                    return (
+                      <li key={item.id}>
+                        <div>
+                          <strong>
+                            {item.title}{' '}
+                            <span className={cx('wb-badge', expired && 'is-keycard')}>
+                              {expired ? '已过期' : COUPON_STATUS_LABELS[item.status]}
+                            </span>
+                          </strong>
+                          <small>
+                            {item.discountKind === 'percent'
+                              ? `满 ¥${item.threshold} 可用 · 减 ${item.percent ?? 0}%（封顶 ¥${item.maxDiscount ?? '无'}）`
+                              : `满 ¥${item.threshold} 减 ¥${item.amount ?? 0}`}{' '}
+                            · {item.stackable ? '可叠加' : '互斥'} · 有效期至 {item.validTo.slice(0, 10)}
+                          </small>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label="删除优惠券"
+                          onClick={() => void saveWalletItems(wallet.items.filter((c) => c.id !== item.id))}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="wb-empty">
+                  券包还是空的。把拼多多账号里能用的券加进来，就能算自己的到手参考价。
+                </p>
+              )}
+            </section>
+
+            <section className="wb-card">
+              <div className="wb-card-head">
+                <h2>
+                  <CheckCircle2 size={18} /> 算算我的到手参考价
+                </h2>
+              </div>
+              <label className="wb-select-row">
+                <span>选择卡带</span>
+                <select value={selectedSlug} onChange={(e) => setSelectedSlug(e.target.value)}>
+                  {sortedGames.map((game) => (
+                    <option key={game.slug} value={game.slug}>
+                      {game.titleZh}{' '}
+                      {game.price?.finalPrice != null ? `(公开 ¥${game.price.finalPrice})` : '(暂无报价)'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {estimate && (
+                <div className="wb-estimate-box">
+                  <div className="wb-estimate-nums">
+                    <div>
+                      <span>公开百亿补贴价</span>
+                      <strong>
+                        {formatYuan(
+                          estimate.publicSummary?.subsidyVerified
+                            ? estimate.publicSummary.finalPrice
+                            : null,
+                        )}
+                      </strong>
+                    </div>
+                    <div>
+                      <span>叠上我的券，试算到手价</span>
+                      <strong className="is-accent">
+                        {formatYuan(estimate.estimate.estimatedFinalPrice)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span>券包能再省</span>
+                      <strong>{formatYuan(estimate.estimate.estimatedSavings)}</strong>
+                    </div>
+                  </div>
+                  {estimate.estimate.applied.length > 0 ? (
+                    <ul className="wb-applied-list">
+                      {estimate.estimate.applied.map((a) => (
+                        <li key={a.couponId}>
+                          <span>{a.reason}</span>
+                          <b>-¥{a.discount}</b>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="wb-empty">
+                      {estimate.estimate.blockedReason === 'no_baseline_price'
+                        ? '本地还没有这张卡带的百亿补贴价，点上面的「同步最新报价」。'
+                        : estimate.estimate.blockedReason === 'wallet_not_synced'
+                          ? '先在「自己加一张券」里把你的券加进来。'
+                          : estimate.estimate.blockedReason === 'session_need_verify'
+                            ? '拼多多弹出安全验证，自动查价和提醒先停了。去桌面端手动完成验证后再试。'
+                            : '券包里还没有能用的平台券。'}
+                    </p>
+                  )}
+                  <small className="wb-disclaimer">{estimate.estimate.disclaimer}</small>
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+
+      <section className="wb-card wb-guardrails">
+        <h2>
+          <ShieldCheck size={18} /> 账号状态和三个底线
+        </h2>
+        <div className="wb-guardrail-row">
+          <span>
+            扫码状态：<b>{sessionStateLabel(status?.session.state ?? 'IDLE')}</b>
+          </span>
+          <span>
+            浏览器占用：
+            <b>
+              {status?.profileLock
+                ? `${status.profileLock.owner} (pid ${status.profileLock.pid})`
+                : '空闲'}
+            </b>
+          </span>
+          <span>
+            匿名报价：<b>{alertConfig?.anonymousShareOptIn ? '已开启' : '关闭'}</b>
+          </span>
+          <span>
+            底线：<b>不付款 · 登录信息只留本机 · 遇到验证就停</b>
+          </span>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/** 轻量提示图标（避免为一个提示额外引入不常用图标）。 */
+function SparkleHintIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 3l1.9 5.6L19.5 10l-5.6 1.4L12 17l-1.9-5.6L4.5 10l5.6-1.4L12 3z"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}

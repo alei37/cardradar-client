@@ -1,0 +1,34 @@
+.client-shell {
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.client-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 20px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--bg-soft);
+}
+
+.client-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.client-main {
+  padding: 16px 0 48px;
+}
+
+@media (max-width: 640px) {
+  .client-topbar {
+    padding: 8px 12px;
+  }
+}

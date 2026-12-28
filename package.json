@@ -1,0 +1,18 @@
+{
+  "name": "cardradar-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.15.0",
+  "description": "CardRadar 本地客户端：本机价格库、券包试算、心愿单提醒与卡带收藏回血账本。",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @cardradar/shared build && pnpm --filter @cardradar/pdd-core build && pnpm --filter @cardradar/local-db build && pnpm --filter @cardradar/client-web build && pnpm --filter @cardradar/desktop build",
+    "desktop": "pnpm --filter @cardradar/desktop dev",
+    "start": "pnpm --filter @cardradar/desktop start",
+    "test": "pnpm --filter @cardradar/desktop exec node --import tsx --test ../../tests/price.test.ts ../../tests/variant.test.ts ../../tests/coupons.test.ts ../../tests/desktop-sidecar.test.ts ../../tests/desktop-pdd-adapter.test.ts ../../tests/pdd-core/profile-lock.test.ts ../../tests/pdd-core/session-machine.test.ts ../../tests/pdd-core/claim-orchestrator.test.ts ../../tests/pdd-core/estimator.test.ts ../../tests/pdd-core/reporter.test.ts"
+  }
+}

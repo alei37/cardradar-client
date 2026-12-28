@@ -1,0 +1,11 @@
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+.pnpm-store/
+coverage/
+logs/
+*.log
+.env
+.env.*
+.DS_Store
