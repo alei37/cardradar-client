@@ -4,6 +4,7 @@
  *
  * 用法：
  *   pnpm desktop [--port=18787] [--cloud=https://cardradar.cc] [--data-dir=~/.cardradar] [--sync] [--open]
+ *   pnpm desktop [--update-url=<url>] [--no-update-check]
  *   pnpm desktop --port 18787 --cloud https://cardradar.cc --data-dir ~/.cardradar --sync
  *   pnpm desktop --help
  *   pnpm desktop --version
@@ -66,6 +67,104 @@ function readVersion(): string {
   }
 }
 
+/**
+ * 重启令牌环境变量。
+ *
+ * 一键更新后 CLI 会优雅关停旧进程再拉起新版本；沿用同一个 Token 才能让已经打开的
+ * 工作台页面（Token 只存在 URL fragment 里）自动重连，不必让用户重新扫码输入。
+ */
+const RESTART_TOKEN_ENV = 'CARDRADAR_RESTART_TOKEN';
+/** 只接受「随机十六进制串」形态的 Token，避免被任意环境变量注入弱口令。 */
+const RESTART_TOKEN_RE = /^[0-9a-f]{32,128}$/i;
+
+function readRestartToken(): string | null {
+  const raw = (process.env[RESTART_TOKEN_ENV] ?? '').trim();
+  return RESTART_TOKEN_RE.test(raw) ? raw : null;
+}
+
+/** 安装根目录：从入口文件向上寻找 Git 工作副本 / pnpm workspace 根，便于更新引擎识别安装形态。 */
+function resolveAppRoot(entry: string): string {
+  let current = path.dirname(path.resolve(entry));
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (
+      fs.existsSync(path.join(current, '.git')) ||
+      fs.existsSync(path.join(current, 'pnpm-workspace.yaml')) ||
+      fs.existsSync(path.join(current, 'portable.json')) ||
+      fs.existsSync(path.join(current, 'cardradar-portable.json'))
+    ) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  // 兜底：入口目录自身就是一个解压即用的发行目录（便携包 / 已暂存的新版本）。
+  const entryDir = path.dirname(path.resolve(entry));
+  if (fs.existsSync(path.join(entryDir, 'package.json'))) return entryDir;
+  return process.cwd();
+}
+
+/**
+ * 重启时要拉起的入口。
+ *
+ * 便携版更新会把新版本暂存到 `<dataDir>/updates/releases/<version>/`，重启必须拉起那份产物；
+ * Git 模式是原地改写工作副本，仍回到原入口即可。拿不到有效指针时一律回退原入口。
+ */
+function resolveLaunchEntry(
+  dataDir: string,
+  fallbackEntry: string,
+): { entry: string; fromStagedRelease: boolean } {
+  try {
+    const raw = fs.readFileSync(path.join(dataDir, 'updates', 'current.json'), 'utf8');
+    const pointer = JSON.parse(raw) as { mode?: unknown; version?: unknown; entry?: unknown };
+    if (
+      pointer.mode === 'portable' &&
+      typeof pointer.version === 'string' &&
+      pointer.version.trim() &&
+      typeof pointer.entry === 'string' &&
+      pointer.entry.trim()
+    ) {
+      const candidate = path.join(dataDir, 'updates', 'releases', pointer.version.trim(), pointer.entry.trim());
+      if (fs.existsSync(candidate)) return { entry: candidate, fromStagedRelease: true };
+    }
+  } catch {
+    // 没有版本指针 / 指针损坏：按原入口重启（Git 模式与首次启动都走这里）。
+  }
+  return { entry: fallbackEntry, fromStagedRelease: false };
+}
+
+/** 当前 CLI 入口（dist/cli.js 优先，开发态回退到 process.argv[1]）。 */
+function resolveCliEntry(): string {
+  try {
+    const candidate = fileURLToPath(new URL('./cli.js', import.meta.url));
+    if (fs.existsSync(candidate)) return candidate;
+  } catch {
+    // 继续回退。
+  }
+  const argvEntry = process.argv[1];
+  if (argvEntry && fs.existsSync(argvEntry)) return argvEntry;
+  throw new Error('找不到 cli.js 入口，无法自动重启');
+}
+
+/** 尽力拿到当前入口路径（拿不到时回退 process.argv[1] / 工作目录）。 */
+function resolveCurrentEntry(): string {
+  try {
+    return resolveCliEntry();
+  } catch {
+    return process.argv[1] ?? process.cwd();
+  }
+}
+
+/** 重启参数：原样透传，只去掉 `--open`，避免重复弹出新浏览器标签页。 */
+function buildRestartArgs(argv: string[]): string[] {
+  const result: string[] = [];
+  for (const arg of argv) {
+    if (arg === '--open' || arg === '--open=true' || arg === 'open') continue;
+    result.push(arg);
+  }
+  return result;
+}
+
 const HELP_TEXT = `CardRadar 本地桌面端
 
 用法:
@@ -75,6 +174,8 @@ const HELP_TEXT = `CardRadar 本地桌面端
   --port <port>        本地服务端口（默认 18787，仅监听 127.0.0.1）
   --cloud <url>        云端公开快照地址（默认 https://cardradar.cc）
   --data-dir <dir>     本地数据目录（默认 ~/.cardradar）
+  --update-url <url>   客户端更新清单地址（默认 <cloud>/api/client/latest，国内镜像优先）
+  --no-update-check    关闭后台自动检查更新（仍可在工作台手动检查）
   --sync               启动时先从云端同步公开快照
   --open               启动后自动打开本地工作台
   --help               显示帮助
@@ -83,6 +184,8 @@ const HELP_TEXT = `CardRadar 本地桌面端
 示例:
   pnpm desktop --port=18787 --cloud=https://cardradar.cc --sync
   pnpm desktop --port 18787 --cloud https://cardradar.cc --sync
+  pnpm desktop --update-url=https://cardradar.cc/api/client/latest
+  pnpm desktop --no-update-check
 `;
 
 function expandHome(value: string): string {
@@ -131,11 +234,24 @@ async function main(): Promise<void> {
         ? expandHome(process.env.CARDRADAR_DATA_DIR)
         : path.join(os.homedir(), '.cardradar');
 
+  // 一键更新后的平滑重启：沿用同一个本机 Token，已打开的工作台页面无需重新输入。
+  const restartToken = readRestartToken();
+  let restartHandler: (() => Promise<void>) | null = null;
+  let shuttingDown = false;
+
   // 后台价格提醒：默认每 15 分钟检查一次（测试/库调用默认关闭）。
   const runtime = createDesktopRuntime({
     dataDir,
     cloudApiBase,
     alertIntervalMs: 15 * 60_000,
+    appRoot: resolveAppRoot(resolveCurrentEntry()),
+    currentVersion: readVersion(),
+    ...(typeof args['update-url'] === 'string' ? { updateManifestUrl: args['update-url'] } : {}),
+    autoCheckUpdates: args['no-update-check'] !== true,
+    onRequestRestart: () => {
+      void restartHandler?.();
+    },
+    ...(restartToken ? { authToken: restartToken } : {}),
   });
   await runtime.lock.acquire({ waitMs: 500 });
   runtime.lock.startHeartbeat();
@@ -262,7 +378,6 @@ async function main(): Promise<void> {
     void runtime.close().finally(() => process.exit(1));
   });
 
-  let shuttingDown = false;
   /** 关停兜底：5 秒内没能优雅退出就强杀残留无头浏览器，绝不留孤儿进程。 */
   const SHUTDOWN_FALLBACK_MS = 5_000;
   const forceShutdown = (code: number): void => {
@@ -292,6 +407,61 @@ async function main(): Promise<void> {
     }
     process.exit(0);
   };
+
+  /**
+   * 平滑自重启（一键更新后调用）。
+   *
+   * 顺序严格遵守：先优雅关停（停定时器、关端口、关 Chromium、释 ProfileLock、关 SQLite），
+   * 再以 detached 方式拉起新版本 cli.js，最后退出旧进程。新进程通过
+   * `CARDRADAR_RESTART_TOKEN` 沿用同一个 Token，已打开的工作台页面无需重新输入即可重连。
+   */
+  const restartToNewVersion = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const fallbackTimer = setTimeout(() => {
+      console.error('[desktop] 重启关停超时（5s），强制结束残留浏览器进程后退出');
+      forceShutdown(1);
+    }, SHUTDOWN_FALLBACK_MS);
+    try {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      runtime.stopScheduler();
+      await runtime.close();
+    } catch (error) {
+      console.error(`[desktop] 重启前关停出错：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      clearTimeout(fallbackTimer);
+    }
+    try {
+      const fallbackEntry = resolveCliEntry();
+      const target = resolveLaunchEntry(runtime.dataDir, fallbackEntry);
+      const passthrough = buildRestartArgs(process.argv.slice(2));
+      // 开发态（tsx 直接跑 .ts）需要带上 --import tsx 才能拉起新进程。
+      const env = { ...process.env, [RESTART_TOKEN_ENV]: runtime.authToken };
+      const child = /\.(exe)$/i.test(target.entry)
+        ? spawn(target.entry, passthrough, { detached: true, stdio: 'ignore', env })
+        : spawn(
+            process.execPath,
+            target.entry.endsWith('.ts')
+              ? ['--import', 'tsx', target.entry, ...passthrough]
+              : [target.entry, ...passthrough],
+            { detached: true, stdio: 'ignore', env },
+          );
+      child.on('error', () => undefined);
+      child.unref();
+      console.log(
+        `[desktop] 新版本已拉起（${target.fromStagedRelease ? '便携包暂存目录' : '原安装目录'}），` +
+          '工作台页面会自动重连（Token 已沿用，无需重新输入）',
+      );
+    } catch (error) {
+      console.error(`[desktop] 拉起新版本失败：${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
+    process.exit(0);
+  };
+  restartHandler = restartToNewVersion;
+
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
 }

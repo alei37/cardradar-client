@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CHANNEL: stable
+  REPO: ${{ github.repository }}
+
+jobs:
+  release:
+    name: 打包便携归档并发布
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: 安装依赖
+        run: pnpm install --no-frozen-lockfile
+      - name: 构建
+        run: pnpm build
+      - name: 离线测试
+        run: pnpm test
+      - name: 读取版本号与发布标签
+        id: meta
+        run: |
+          set -eu
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v$VERSION"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "archive=cardradar-client-$VERSION-portable.tar.gz" >> "$GITHUB_OUTPUT"
+      - name: 打包便携预编译归档
+        env:
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+        run: |
+          set -eu
+          mkdir -p release
+          tar -czf "release/$ARCHIVE" \
+            package.json \
+            pnpm-workspace.yaml \
+            pnpm-lock.yaml \
+            LICENSE \
+            README.md \
+            packages/*/package.json \
+            packages/*/dist \
+            apps/desktop/package.json \
+            apps/desktop/dist \
+            apps/client-web/dist
+      - name: 计算 SHA-256 并生成 latest.json
+        id: manifest
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+        run: |
+          set -eu
+          cd release
+          SHA256="$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)"
+          SIZE="$(wc -c < "$ARCHIVE" | tr -d ' ')"
+          printf '%s  %s\n' "$SHA256" "$ARCHIVE" > "$ARCHIVE.sha256"
+          SHA256="$SHA256" SIZE="$SIZE" node --input-type=module -e '
+          import fs from "node:fs";
+          const version = process.env.VERSION ?? "";
+          const tag = process.env.TAG ?? "";
+          const archive = process.env.ARCHIVE ?? "";
+          const repo = process.env.REPO ?? "";
+          const manifest = {
+            version,
+            tag,
+            channel: process.env.CHANNEL ?? "stable",
+            publishedAt: new Date().toISOString(),
+            notes: ["便携预编译版 " + version + "：工作台一键更新、SHA-256 校验与失败回滚。"],
+            releaseUrl: "https://github.com/" + repo + "/releases/tag/" + tag,
+            assets: [
+              {
+                platform: "portable-bundle",
+                filename: archive,
+                url: "https://github.com/" + repo + "/releases/download/" + tag + "/" + archive,
+                sha256: process.env.SHA256 ?? "",
+                size: Number(process.env.SIZE ?? "0"),
+              },
+            ],
+          };
+          fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+      - name: 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+        run: |
+          set -eu
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖上传产物。"
+            gh release upload "$TAG" \
+              "release/$ARCHIVE" \
+              "release/$ARCHIVE.sha256" \
+              "release/latest.json" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "release/$ARCHIVE" \
+              "release/$ARCHIVE.sha256" \
+              "release/latest.json" \
+              --title "CardRadar 客户端 $TAG" \
+              --generate-notes
+          fi
+      - name: 同步到国内镜像（可选）
+        env:
+          # 国内镜像地址，例如 https://cardradar.cc；没配置就跳过这一步。
+          MIRROR_BASE: ${{ secrets.CARDRADAR_RELEASE_WEBHOOK_URL }}
+          MIRROR_TOKEN: ${{ secrets.CARDRADAR_RELEASE_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+          SHA256: ${{ steps.manifest.outputs.sha256 }}
+        run: |
+          set -eu
+          if [ -z "$MIRROR_BASE" ] || [ -z "$MIRROR_TOKEN" ]; then
+            echo "仓库没有配置国内镜像推送地址或令牌，本次只发布 GitHub Release。"
+            exit 0
+          fi
+          BASE="${MIRROR_BASE%/}"
+          MIRROR_URL="$BASE/releases/client/$TAG/$ARCHIVE"
+          # 先传镜像包：服务端会重算 SHA-256 并强制比对，不一致就不落盘。
+          curl -sS -f --retry 3 --retry-delay 5 -X POST \
+            "$BASE/api/ingest/client-release/asset?tag=$TAG&filename=$ARCHIVE" \
+            -H "Authorization: Bearer $MIRROR_TOKEN" \
+            -H "x-cardradar-sha256: $SHA256" \
+            -H "content-type: application/octet-stream" \
+            --data-binary @"release/$ARCHIVE" \
+            -o /dev/null
+          # 再推清单，顺手把镜像下载地址写进 assets，工作台就能优先走国内镜像。
+          MIRROR_URL="$MIRROR_URL" node --input-type=module -e '
+          import fs from "node:fs";
+          const file = "release/latest.json";
+          const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+          manifest.assets = manifest.assets.map((asset) => ({ ...asset, mirrorUrl: process.env.MIRROR_URL }));
+          fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
+          '
+          curl -sS -f --retry 3 --retry-delay 5 -X POST \
+            "$BASE/api/ingest/client-release" \
+            -H "Authorization: Bearer $MIRROR_TOKEN" \
+            -H "content-type: application/json" \
+            --data-binary @release/latest.json \
+            -o /dev/null
+          echo "镜像包与更新清单已同步：$BASE"

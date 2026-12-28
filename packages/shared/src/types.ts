@@ -363,3 +363,62 @@ export interface AccessoryPriceSummary {
   bestOfferUrl: string | null;
   bestOfferTitle: string | null;
 }
+
+/** 客户端更新通道：稳定版 / 测试版。 */
+export type ClientReleaseChannel = 'stable' | 'beta';
+
+/** 发布清单中的单个平台产物（含镜像地址与 SHA-256 校验值）。 */
+export interface ClientReleaseAsset {
+  platform: string;
+  filename: string;
+  url: string;
+  mirrorUrl?: string;
+  sha256: string;
+  size: number;
+}
+
+/** 客户端发布清单，由发版流水线生成、客户端拉取后校验。 */
+export interface ClientReleaseManifest {
+  version: string;
+  tag: string;
+  channel: ClientReleaseChannel;
+  publishedAt: string;
+  minVersion?: string;
+  mandatory?: boolean;
+  notes: string[];
+  releaseUrl: string;
+  signature?: string;
+  assets: ClientReleaseAsset[];
+}
+
+/** 客户端形态：便携版 / Git 工作副本 / 手动安装。 */
+export type ClientUpdateMode = 'portable' | 'git' | 'manual';
+
+/** 一键更新的状态机阶段。 */
+export type ClientUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'verifying'
+  | 'applying'
+  | 'ready_restart'
+  | 'restarting'
+  | 'error';
+
+/** 客户端更新面板的完整状态快照。 */
+export interface ClientUpdateState {
+  currentVersion: string;
+  channel: ClientReleaseChannel;
+  mode: ClientUpdateMode;
+  autoCheckEnabled: boolean;
+  updateAvailable: boolean;
+  dismissedVersion: string | null;
+  checkedAt: string | null;
+  phase: ClientUpdatePhase;
+  progressPercent: number | null;
+  message: string | null;
+  lastError: string | null;
+  latest: ClientReleaseManifest | null;
+  rollbackAvailable: boolean;
+  previousVersion: string | null;
+}

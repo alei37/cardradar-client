@@ -51,6 +51,7 @@ import {
 } from '@cardradar/local-db';
 import { pickDefaultVariant, round2, type CardType } from '@cardradar/shared';
 import { DesktopChromiumAdapter } from './pdd-browser-adapter.js';
+import { ClientUpdater } from './updater.js';
 
 export interface WishlistItem {
   slug: string;
@@ -146,6 +147,8 @@ export interface DesktopSyncMeta {
 export interface DesktopSidecarOptions {
   dataDir?: string;
   dbPath?: string;
+  /** 安装根目录（更新引擎据此识别 Git 工作副本 / 便携目录）；默认当前工作目录。 */
+  appRoot?: string;
   cloudApiBase?: string;
   authToken?: string;
   webDist?: string;
@@ -163,6 +166,19 @@ export interface DesktopSidecarOptions {
   pddAdapter?: PddCoreAdapter;
   /** 领券编排策略覆盖项；未指定的字段沿用 `@cardradar/pdd-core` 的默认值。 */
   claimPolicy?: Partial<ClaimQueuePolicy>;
+  /** 当前客户端版本（用于更新检查比对，默认读取 apps/desktop/package.json）。 */
+  currentVersion?: string;
+  /** 更新清单地址（默认 `${cloudApiBase}/api/client/latest`）。 */
+  updateManifestUrl?: string;
+  /**
+   * 是否启动后台自动检查更新。sidecar 默认关闭（保证库调用与测试完全离线），
+   * CLI 会按 `--no-update-check` 显式开启。
+   */
+  autoCheckUpdates?: boolean;
+  /** 测试注入的更新引擎；未传入时按 sidecar 配置懒创建真实引擎。 */
+  updater?: ClientUpdater;
+  /** 应用更新后需要重启时的回调（CLI 用它优雅关停并拉起新版本）。 */
+  onRequestRestart?: () => void | Promise<void>;
 }
 
 /** 桌面端选项的兼容别名。 */
@@ -178,6 +194,8 @@ export interface DesktopSidecarRuntime {
   cloudApiBase: string;
   lock: ProfileLock;
   sessionMachine: SessionMachine;
+  /** 客户端更新引擎（工作台更新面板 / 自动化测试共用）。 */
+  updater: ClientUpdater;
   stopScheduler: () => void;
   close: () => Promise<void>;
 }
@@ -304,6 +322,18 @@ const alertsCheckSchema = z.object({
 const alertsTestSchema = z.object({
   webhookUrl: z.string().max(500).nullable().optional(),
   webhookFormat: z.enum(['generic', 'bark', 'feishu', 'dingtalk']).optional(),
+});
+
+const updateCheckSchema = z.object({
+  force: z.boolean().optional(),
+});
+
+const updateDismissSchema = z.object({
+  version: z.string().max(40).nullable(),
+});
+
+const updateApplySchema = z.object({
+  restart: z.boolean().optional(),
 });
 
 const PDD_CLAIM_ENTRIES = ['brand_subsidy_activity', 'coupon_center', 'checkin_page'] as const;
@@ -797,6 +827,32 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   const cloudApiBase = normalizeCloudApiBase(options.cloudApiBase ?? DEFAULT_CLOUD_API) ?? DEFAULT_CLOUD_API;
   const authToken = options.authToken ?? crypto.randomBytes(24).toString('hex');
   const fetchImpl = options.fetchImpl ?? fetch;
+  // 客户端更新引擎：检查只读、可离线测试；只有用户点击后才会真正下载 / 替换。
+  const updater =
+    options.updater ??
+    new ClientUpdater({
+      appRoot: options.appRoot ?? process.cwd(),
+      dataDir,
+      ...(options.currentVersion ? { currentVersion: options.currentVersion } : {}),
+      cloudApiBase,
+      ...(options.updateManifestUrl ? { updateManifestUrl: options.updateManifestUrl } : {}),
+      autoCheckEnabled: options.autoCheckUpdates === true,
+      fetchImpl,
+    });
+  const requestRestart = options.onRequestRestart;
+  /** 响应发出后再异步触发重启：先让工作台拿到「更新已就绪」，再由 CLI 优雅重启。 */
+  const scheduleRequestRestart = (): void => {
+    if (!requestRestart) return;
+    const timer = setTimeout(() => {
+      try {
+        void Promise.resolve(requestRestart()).catch(() => undefined);
+      } catch {
+        // 重启失败由 CLI 的关停兜底处理，绝不阻断本地接口。
+      }
+    }, 0);
+    (timer as { unref?: () => void }).unref?.();
+  };
+  if (updater.autoCheckEnabled) updater.startBackgroundChecks();
   const schedulerIntervalMs =
     typeof options.alertIntervalMs === 'number' && options.alertIntervalMs > 0
       ? Math.floor(options.alertIntervalMs)
@@ -1624,6 +1680,124 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // 客户端更新（Wave 10）：全部路由受 ADR-1 Host/Origin/Bearer Token 保护。
+  // 检查接口只读；apply / rollback 必须由用户在点击后调用，且拼多多操作进行中一律 409。
+  // ---------------------------------------------------------------------------
+
+  /** 更新相关接口在拼多多扫码 / 领券进行中必须让路：返回 409 并给出清晰中文提示。 */
+  const updateBusyPayload = () => ({
+    ok: false as const,
+    code: 'PDD_OPERATION_BUSY',
+    message: '拼多多扫码 / 领券操作正在进行，请等扫码或领券结束后再更新，避免中断浏览器会话',
+    error: {
+      code: 'PDD_OPERATION_BUSY',
+      message: '拼多多扫码 / 领券操作正在进行，请等扫码或领券结束后再更新，避免中断浏览器会话',
+    },
+  });
+
+  /** 统一错误响应：同时给出顶层 message（工作台直接展示）与结构化 error。 */
+  const updateErrorPayload = (error: { code: string; message: string }, extra: Record<string, unknown> = {}) => ({
+    ok: false as const,
+    code: error.code,
+    message: error.message,
+    error,
+    ...extra,
+  });
+
+  app.get('/api/local/update/status', (c) => {
+    return c.json({ ok: true, state: updater.getState() });
+  });
+
+  app.post('/api/local/update/check', async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = updateCheckSchema.safeParse(raw ?? {});
+    if (!parsed.success) {
+      return c.json(
+        { ok: false, error: { code: 'INVALID_REQUEST', message: '检查更新参数格式不正确' }, issues: parsed.error.issues },
+        400,
+      );
+    }
+    const result = await updater.checkForUpdate({ force: parsed.data.force === true });
+    if (!result.ok) {
+      return c.json(
+        updateErrorPayload(result.error ?? { code: 'CHECK_FAILED', message: '检查更新失败，请稍后重试' }, {
+          state: result.state,
+        }),
+        502,
+      );
+    }
+    return c.json({ ok: true, notModified: result.notModified === true, skipped: result.skipped, state: result.state });
+  });
+
+  app.post('/api/local/update/dismiss', async (c) => {
+    const raw = await c.req.json().catch(() => null);
+    const parsed = updateDismissSchema.safeParse(raw ?? { version: null });
+    if (!parsed.success) {
+      return c.json(
+        updateErrorPayload(
+          { code: 'INVALID_REQUEST', message: '忽略版本参数格式不正确' },
+          { issues: parsed.error.issues },
+        ),
+        400,
+      );
+    }
+    return c.json({ ok: true, state: updater.dismissVersion(parsed.data.version) });
+  });
+
+  app.post('/api/local/update/apply', async (c) => {
+    // P0 红线：拼多多扫码 / 领券进行中绝不允许替换客户端文件（会中断浏览器会话）。
+    if (pddOperationBusy) return c.json(updateBusyPayload(), 409);
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = updateApplySchema.safeParse(raw ?? {});
+    if (!parsed.success) {
+      return c.json(
+        updateErrorPayload(
+          { code: 'INVALID_REQUEST', message: '更新参数格式不正确' },
+          { issues: parsed.error.issues },
+        ),
+        400,
+      );
+    }
+    const result = await updater.applyUpdate({ confirmedByUser: true, restart: false });
+    if (!result.ok) {
+      const status = result.error?.code === 'UPDATE_NOT_AVAILABLE' ? 409 : 502;
+      return c.json(
+        updateErrorPayload(result.error ?? { code: 'UPDATE_FAILED', message: result.message }, {
+          result,
+          state: updater.getState(),
+        }),
+        status,
+      );
+    }
+    const restartRequested = parsed.data.restart === true;
+    if (restartRequested) scheduleRequestRestart();
+    return c.json({ ok: true, result, restartRequested, state: updater.getState() });
+  });
+
+  app.post('/api/local/update/rollback', async (c) => {
+    if (pddOperationBusy) return c.json(updateBusyPayload(), 409);
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = updateApplySchema.safeParse(raw ?? {});
+    if (!parsed.success) {
+      return c.json(updateErrorPayload({ code: 'INVALID_REQUEST', message: '回滚参数格式不正确' }), 400);
+    }
+    const result = await updater.rollback();
+    if (!result.ok) {
+      const status = result.error?.code === 'ROLLBACK_UNAVAILABLE' ? 409 : 502;
+      return c.json(
+        updateErrorPayload(result.error ?? { code: 'ROLLBACK_FAILED', message: result.message }, {
+          result,
+          state: updater.getState(),
+        }),
+        status,
+      );
+    }
+    const restartRequested = parsed.data.restart === true;
+    if (restartRequested) scheduleRequestRestart();
+    return c.json({ ok: true, result, restartRequested, state: updater.getState() });
+  });
+
   app.post('/api/local/pdd/qr/start', async (c) => {
     if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
     try {
@@ -1957,9 +2131,12 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     cloudApiBase,
     lock,
     sessionMachine,
+    updater,
     stopScheduler,
     async close() {
       stopScheduler();
+      // 停掉后台更新定时器：进程退出后不允许残留任何自动检查。
+      updater.stopBackgroundChecks();
       const adapter = pddAdapter;
       pddAdapter = null;
       if (adapter) {

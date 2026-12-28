@@ -13,6 +13,6 @@
     "build": "pnpm --filter @cardradar/shared build && pnpm --filter @cardradar/pdd-core build && pnpm --filter @cardradar/local-db build && pnpm --filter @cardradar/client-web build && pnpm --filter @cardradar/desktop build",
     "desktop": "pnpm --filter @cardradar/desktop dev",
     "start": "pnpm --filter @cardradar/desktop start",
-    "test": "pnpm --filter @cardradar/desktop exec node --import tsx --test ../../tests/price.test.ts ../../tests/variant.test.ts ../../tests/coupons.test.ts ../../tests/desktop-sidecar.test.ts ../../tests/desktop-pdd-adapter.test.ts ../../tests/pdd-core/profile-lock.test.ts ../../tests/pdd-core/session-machine.test.ts ../../tests/pdd-core/claim-orchestrator.test.ts ../../tests/pdd-core/estimator.test.ts ../../tests/pdd-core/reporter.test.ts"
+    "test": "pnpm --filter @cardradar/desktop exec node --import tsx --test ../../tests/version.test.ts ../../tests/price.test.ts ../../tests/variant.test.ts ../../tests/coupons.test.ts ../../tests/desktop-sidecar.test.ts ../../tests/desktop-pdd-adapter.test.ts ../../tests/desktop-updater.test.ts ../../tests/pdd-core/profile-lock.test.ts ../../tests/pdd-core/session-machine.test.ts ../../tests/pdd-core/claim-orchestrator.test.ts ../../tests/pdd-core/estimator.test.ts ../../tests/pdd-core/reporter.test.ts"
   }
 }

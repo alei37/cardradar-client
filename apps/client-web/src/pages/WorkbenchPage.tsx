@@ -24,6 +24,9 @@ import {
   cardTypeLabel,
   cardTypeShortLabel,
   formatYuan,
+  type ClientReleaseManifest,
+  type ClientUpdatePhase,
+  type ClientUpdateState,
   type CardType,
   type GameWithPrice,
 } from '@cardradar/shared';
@@ -533,6 +536,139 @@ function QrCountdown({ expiresAt, active }: { expiresAt: string; active: boolean
   return <b>{secondsLeft}</b>;
 }
 
+// ---------------------------------------------------------------------------
+// 客户端更新：只跟本机 /api/local/update/* 打交道
+// ---------------------------------------------------------------------------
+
+const UPDATE_STATUS_URL = '/api/local/update/status';
+const UPDATE_CHECK_URL = '/api/local/update/check';
+const UPDATE_APPLY_URL = '/api/local/update/apply';
+const UPDATE_DISMISS_URL = '/api/local/update/dismiss';
+const UPDATE_ROLLBACK_URL = '/api/local/update/rollback';
+
+/** 进入更新态后每 1.5 秒看一次进度，重启重连最多等 30 秒。 */
+const UPDATE_POLL_INTERVAL_MS = 1500;
+const UPDATE_RECONNECT_WINDOW_MS = 30_000;
+
+/** 这些阶段要持续轮询：下载、校验、应用、就绪待重启、重启中。 */
+const UPDATE_RUNNING_PHASES: ClientUpdatePhase[] = [
+  'downloading',
+  'verifying',
+  'applying',
+  'ready_restart',
+  'restarting',
+];
+
+const UPDATE_PHASE_SET = new Set<string>([
+  'idle',
+  'checking',
+  'downloading',
+  'verifying',
+  'applying',
+  'ready_restart',
+  'restarting',
+  'error',
+]);
+
+const UPDATE_STEP_LABELS: Array<{ phase: ClientUpdatePhase; label: string }> = [
+  { phase: 'downloading', label: '下载中' },
+  { phase: 'verifying', label: '校验 SHA-256' },
+  { phase: 'applying', label: '应用新版本' },
+  { phase: 'restarting', label: '重启重连中' },
+];
+
+const UPDATE_PHASE_LABELS: Record<ClientUpdatePhase, string> = {
+  idle: '没有进行中的更新',
+  checking: '正在检查新版本…',
+  downloading: '正在下载新版本…',
+  verifying: '正在校验安装包的 SHA-256…',
+  applying: '正在应用新版本…',
+  ready_restart: '新版本已就绪，重启后生效。',
+  restarting: '正在重启，马上重连…',
+  error: '这次更新没成功。',
+};
+
+/** 服务端只回错误码，这里把常见的几种翻成人话，没收录的原样展示。 */
+const UPDATE_ERROR_HINTS: Record<string, string> = {
+  coupon_task_running: '当前有领券任务在跑，等这一轮结束再更新。',
+  claim_task_running: '当前有领券任务在跑，等这一轮结束再更新。',
+  task_running: '当前有领券任务在跑，等这一轮结束再更新。',
+  workspace_dirty: '工作区有未提交修改，先提交或收起来再更新。',
+  dirty_workspace: '工作区有未提交修改，先提交或收起来再更新。',
+  git_worktree_dirty: '工作区有未提交修改，先提交或收起来再更新。',
+  checksum_mismatch: '安装包校验没通过，重试一次就好。',
+  checksum_failed: '安装包校验没通过，重试一次就好。',
+  sha256_mismatch: '安装包校验没通过，重试一次就好。',
+  download_failed: '安装包没下下来，检查下网络再重试。',
+  network_error: '网络断了，安装包没下下来，重试一次。',
+  apply_failed: '应用新版本没成功，可以直接重试。',
+  permission_denied: '没权限写入安装目录，换个有写权限的位置再试。',
+  no_release_found: '发布页上还没找到可用的安装包。',
+  unsupported_platform: '这个系统暂时没有对应的安装包。',
+};
+
+/** 版本号统一带 v 前缀展示。 */
+function formatVersion(version: string | null | undefined): string {
+  const trimmed = (version ?? '').trim();
+  if (!trimmed) return '';
+  return trimmed.startsWith('v') ? trimmed : `v${trimmed}`;
+}
+
+function isUpdatePhase(value: unknown): value is ClientUpdatePhase {
+  return typeof value === 'string' && UPDATE_PHASE_SET.has(value);
+}
+
+/**
+ * 更新快照可能是响应体本身，也可能包一层 { state }，两种都认。
+ * 字段对不上或阶段不认识就当作没读到，页面按「更新没起来」处理。
+ */
+function readUpdateState(payload: unknown): ClientUpdateState | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const record = payload as Record<string, unknown>;
+  const nested = record.state ?? record.update ?? record;
+  if (!nested || typeof nested !== 'object') return null;
+  const raw = nested as Record<string, unknown>;
+  if (typeof raw.currentVersion !== 'string' || !isUpdatePhase(raw.phase)) return null;
+  return {
+    currentVersion: raw.currentVersion,
+    channel: raw.channel === 'beta' ? 'beta' : 'stable',
+    mode: raw.mode === 'portable' || raw.mode === 'git' ? raw.mode : 'manual',
+    autoCheckEnabled: raw.autoCheckEnabled === true,
+    updateAvailable: raw.updateAvailable === true,
+    dismissedVersion: typeof raw.dismissedVersion === 'string' ? raw.dismissedVersion : null,
+    checkedAt: typeof raw.checkedAt === 'string' ? raw.checkedAt : null,
+    phase: raw.phase,
+    progressPercent: typeof raw.progressPercent === 'number' ? raw.progressPercent : null,
+    message: typeof raw.message === 'string' ? raw.message : null,
+    lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
+    latest:
+      raw.latest && typeof raw.latest === 'object'
+        ? (raw.latest as ClientReleaseManifest)
+        : null,
+    rollbackAvailable: raw.rollbackAvailable === true,
+    previousVersion: typeof raw.previousVersion === 'string' ? raw.previousVersion : null,
+  };
+}
+
+/** 当前阶段落在四步流程的第几步，-1 表示不在流程里。 */
+function updateStepIndex(phase: ClientUpdatePhase): number {
+  if (phase === 'downloading') return 0;
+  if (phase === 'verifying') return 1;
+  if (phase === 'applying') return 2;
+  if (phase === 'ready_restart' || phase === 'restarting') return 3;
+  return -1;
+}
+
+function describeUpdateError(state: ClientUpdateState | null): string {
+  const raw = (state?.lastError ?? state?.message ?? '').trim();
+  if (!raw) return '这次更新没成功，重试一次看看。';
+  const key = raw.replace(/[\s-]+/g, '_').toLowerCase();
+  const hint = UPDATE_ERROR_HINTS[raw] ?? UPDATE_ERROR_HINTS[key];
+  if (hint) return hint;
+  if (/[\u4e00-\u9fa5]/.test(raw)) return raw;
+  return `这次更新没成功（${raw}），重试一次看看。`;
+}
+
 export function WorkbenchPage() {
   useDocumentTitle('本地工作台 · CardRadar 桌面端');
   const [token, setToken] = useState<string>(() => readBootstrapToken());
@@ -589,7 +725,20 @@ export function WorkbenchPage() {
   const [claimDailyLimit, setClaimDailyLimit] = useState<number | null>(null);
   const [claimHalted, setClaimHalted] = useState(false);
   const [claimRunning, setClaimRunning] = useState(false);
+  const [updateState, setUpdateState] = useState<ClientUpdateState | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateApplying, setUpdateApplying] = useState(false);
+  const [updateDismissing, setUpdateDismissing] = useState(false);
+  const [updateRollingBack, setUpdateRollingBack] = useState(false);
+  const [updateHint, setUpdateHint] = useState('');
+  const [updateHintFailed, setUpdateHintFailed] = useState(false);
+  const [updatePollStalled, setUpdatePollStalled] = useState(false);
+  // 更新请求发出去后连接先断（桌面端在重启）时置位：继续轮询，直到新版本回来。
+  const [updateRecovering, setUpdateRecovering] = useState(false);
+  const [updateDoneVersion, setUpdateDoneVersion] = useState('');
   const qrPollBusyRef = useRef(false);
+  const updatePollBusyRef = useRef(false);
+  const updateReloadRef = useRef(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const tabRefs = useRef<Record<WorkbenchTab, HTMLButtonElement | null>>({
     cabinet: null,
@@ -698,6 +847,261 @@ export function WorkbenchPage() {
   useEffect(() => {
     void loadClaimHistory();
   }, [loadClaimHistory]);
+
+  // 更新状态以本机快照为准：读不到（旧桌面端还没这个接口）就静默跳过，
+  // 查价、记账、领券照常，不拿一个「检查失败」打扰用户。
+  const loadUpdateState = useCallback(async () => {
+    if (!localHost || !token) return;
+    try {
+      const response = await fetch(UPDATE_STATUS_URL, {
+        headers: { accept: 'application/json', authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (!response.ok) return;
+      const next = readUpdateState(await response.json().catch(() => null));
+      if (next) setUpdateState(next);
+    } catch {
+      // 更新接口连不上就不显示更新提示，不影响其它功能。
+    }
+  }, [localHost, token]);
+
+  useEffect(() => {
+    void loadUpdateState();
+  }, [loadUpdateState]);
+
+  // 顺手的短提示别一直挂着，6 秒后自己收起来；报错提示留着让用户看清。
+  useEffect(() => {
+    if (!updateHint || updateHintFailed) return undefined;
+    const timer = window.setTimeout(() => setUpdateHint(''), 6000);
+    return () => window.clearTimeout(timer);
+  }, [updateHint, updateHintFailed]);
+
+  /** 更新类 POST 统一走这里：失败时把服务端的中文提示原样抛给调用方。 */
+  const postUpdateAction = useCallback(
+    async (url: string, body: Record<string, unknown>): Promise<ClientUpdateState | null> => {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(body),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        message?: unknown;
+        error?: unknown;
+      } | null;
+      if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error('本机解锁码变了，刷新页面重新解锁后再试。');
+        }
+        if (response.status === 404) {
+          throw new Error('这个桌面端还没有更新接口，先下载新版本手动覆盖一次吧。');
+        }
+        const message =
+          typeof payload?.message === 'string'
+            ? payload.message
+            : typeof payload?.error === 'string'
+              ? payload.error
+              : `更新请求没成功（HTTP ${response.status}）`;
+        throw new Error(message);
+      }
+      return readUpdateState(payload);
+    },
+    [token],
+  );
+
+  /**
+   * 更新态轮询：下载/校验/应用/重启期间每 1.5 秒看一次快照。
+   * 重启时连接会被掐断，这里的失败不当作错误；连上且版本号已换就提示并刷新。
+   */
+  useEffect(() => {
+    if (!localHost || !token) return undefined;
+    const phase = updateState?.phase ?? 'idle';
+    const running = UPDATE_RUNNING_PHASES.includes(phase);
+    if (!running && !updateRecovering) return undefined;
+    const targetVersion = updateState?.latest?.version ?? '';
+    const restarting = phase === 'restarting';
+    const startedAt = Date.now();
+    let cancelled = false;
+    let settled = false;
+
+    const finish = (version: string) => {
+      if (settled || updateReloadRef.current) return;
+      settled = true;
+      updateReloadRef.current = true;
+      setUpdateDoneVersion(version);
+      setUpdateRecovering(false);
+      setUpdatePollStalled(false);
+      window.setTimeout(() => window.location.reload(), 2000);
+    };
+
+    const giveUp = (message: string) => {
+      if (settled) return;
+      settled = true;
+      setUpdateRecovering(false);
+      setUpdatePollStalled(true);
+      setUpdateHint(message);
+      setUpdateHintFailed(true);
+    };
+
+    const poll = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (updatePollBusyRef.current) return;
+      if (updateRecovering && Date.now() - startedAt > UPDATE_RECONNECT_WINDOW_MS) {
+        giveUp('等了半分钟还没等到新版本。桌面端可能没起来，刷新页面重新解锁后再看一眼。');
+        return;
+      }
+      if (restarting && Date.now() - startedAt > UPDATE_RECONNECT_WINDOW_MS) {
+        setUpdatePollStalled(true);
+      }
+      updatePollBusyRef.current = true;
+      try {
+        const response = await fetch(UPDATE_STATUS_URL, {
+          headers: { accept: 'application/json', authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (cancelled || !response.ok) return;
+        const next = readUpdateState(await response.json().catch(() => null));
+        if (!next || cancelled) return;
+        setUpdateState(next);
+        setUpdatePollStalled(false);
+        if (UPDATE_RUNNING_PHASES.includes(next.phase)) setUpdateRecovering(false);
+        if (next.phase === 'error') {
+          setUpdateRecovering(false);
+          return;
+        }
+        if (targetVersion && next.currentVersion === targetVersion) {
+          finish(next.currentVersion);
+        }
+      } catch {
+        // 重启过程中连接断开属于正常现象，等下一次轮询再试。
+      } finally {
+        updatePollBusyRef.current = false;
+      }
+    };
+
+    const timer = window.setInterval(() => void poll(), UPDATE_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [localHost, token, updateState?.phase, updateState?.latest?.version, updateRecovering]);
+
+  const handleCheckUpdate = async () => {
+    if (updateChecking) return;
+    setUpdateChecking(true);
+    setUpdateHintFailed(false);
+    try {
+      const next = await postUpdateAction(UPDATE_CHECK_URL, {});
+      if (next) {
+        setUpdateState(next);
+        setUpdateHint(
+          next.updateAvailable
+            ? ''
+            : `当前已经是最新版本 ${formatVersion(next.currentVersion)}。`,
+        );
+      } else {
+        await loadUpdateState();
+      }
+    } catch (err) {
+      setUpdateHint(err instanceof Error ? err.message : '检查更新没成功，稍后再试。');
+      setUpdateHintFailed(true);
+      await loadUpdateState();
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (updateApplying) return;
+    updateReloadRef.current = false;
+    setUpdateApplying(true);
+    setUpdateHint('');
+    setUpdateHintFailed(false);
+    setUpdatePollStalled(false);
+    try {
+      const next = await postUpdateAction(UPDATE_APPLY_URL, { restart: true });
+      if (next) {
+        setUpdateState(next);
+        setUpdateRecovering(
+          next.phase !== 'error' && !UPDATE_RUNNING_PHASES.includes(next.phase),
+        );
+      } else {
+        await loadUpdateState();
+        setUpdateRecovering(true);
+      }
+    } catch (err) {
+      // 桌面端重启会先断掉 HTTP 连接，这时继续轮询等新版本回来。
+      if (err instanceof TypeError) {
+        setUpdateRecovering(true);
+        setUpdateHint('更新请求发出去后连接断了，桌面端应该在重启，页面会自己等新版本回来。');
+      } else {
+        setUpdateHint(err instanceof Error ? err.message : '开始更新没成功，稍后再试。');
+        setUpdateHintFailed(true);
+        await loadUpdateState();
+      }
+    } finally {
+      setUpdateApplying(false);
+    }
+  };
+
+  const handleDismissUpdate = async () => {
+    if (updateDismissing) return;
+    setUpdateDismissing(true);
+    setUpdateHint('');
+    setUpdateHintFailed(false);
+    try {
+      const next = await postUpdateAction(UPDATE_DISMISS_URL, {
+        version: updateState?.latest?.version ?? '',
+      });
+      if (next) {
+        setUpdateState(next);
+      } else {
+        setUpdateState((prev) =>
+          prev?.latest ? { ...prev, dismissedVersion: prev.latest.version } : prev,
+        );
+      }
+    } catch (err) {
+      setUpdateHint(err instanceof Error ? err.message : '稍后提醒没设置成功，再试一次。');
+      setUpdateHintFailed(true);
+    } finally {
+      setUpdateDismissing(false);
+    }
+  };
+
+  const handleRollbackUpdate = async () => {
+    if (updateRollingBack) return;
+    updateReloadRef.current = false;
+    setUpdateRollingBack(true);
+    setUpdateHint('');
+    setUpdateHintFailed(false);
+    try {
+      const next = await postUpdateAction(UPDATE_ROLLBACK_URL, { restart: true });
+      if (next) {
+        setUpdateState(next);
+        setUpdateRecovering(
+          next.phase !== 'error' && !UPDATE_RUNNING_PHASES.includes(next.phase),
+        );
+      } else {
+        await loadUpdateState();
+        setUpdateRecovering(true);
+      }
+    } catch (err) {
+      if (err instanceof TypeError) {
+        setUpdateRecovering(true);
+        setUpdateHint('回滚请求发出去后连接断了，桌面端正在换回上一版。');
+      } else {
+        setUpdateHint(err instanceof Error ? err.message : '回滚没成功，稍后再试。');
+        setUpdateHintFailed(true);
+        await loadUpdateState();
+      }
+    } finally {
+      setUpdateRollingBack(false);
+    }
+  };
 
   // 二维码出来后每 2.5 秒问一次登录结果，登录成功、过期或遇到验证就停。
   // 依赖只取 sessionId / state 两个标量：轮询回来的新对象不会把定时器拆了重建。
@@ -1525,6 +1929,24 @@ export function WorkbenchPage() {
         : notificationPermission === 'denied'
           ? '已被浏览器拒绝'
           : '尚未授权';
+  const updateLatest = updateState?.latest ?? null;
+  const updatePhase = updateState?.phase ?? 'idle';
+  const updateRunning = UPDATE_RUNNING_PHASES.includes(updatePhase);
+  const updateLatestVersion = updateLatest?.version ?? '';
+  const updateReleaseUrl = updateLatest?.releaseUrl ?? '';
+  const updateManual = (updateState?.mode ?? 'manual') === 'manual';
+  const updateProgress = updateState?.progressPercent ?? null;
+  // 命中国内镜像的标记跟着发布清单走：任一平台产物配了镜像地址就算。
+  const updateMirrored = Boolean(updateLatest?.assets?.some((asset) => Boolean(asset.mirrorUrl)));
+  const updateAttention = Boolean(
+    updateState &&
+      ((updateState.updateAvailable &&
+        updateLatestVersion &&
+        updateLatestVersion !== (updateState.dismissedVersion ?? '')) ||
+        updateRunning ||
+        updatePhase === 'error'),
+  );
+  const showUpdateBanner = Boolean(updateState && (updateAttention || updateDoneVersion));
 
   if (!localHost) {
     return (
@@ -1670,6 +2092,23 @@ export function WorkbenchPage() {
           </p>
         </div>
         <div className="wb-btn-row">
+          {updateState && (
+            <span
+              className={cx('wb-version-chip', updateAttention && 'has-update')}
+              title="当前客户端版本"
+            >
+              {formatVersion(updateState.currentVersion)}
+            </span>
+          )}
+          <button
+            type="button"
+            className="button button-ghost"
+            disabled={updateChecking}
+            onClick={() => void handleCheckUpdate()}
+          >
+            <RefreshCw size={16} className={cx(updateChecking && 'spin')} />
+            {updateChecking ? '正在检查…' : '检查更新'}
+          </button>
           <input
             ref={backupInputRef}
             type="file"
@@ -1709,6 +2148,193 @@ export function WorkbenchPage() {
           </button>
         </div>
       </header>
+
+      {updateHint && !showUpdateBanner && (
+        <div
+          className={cx('workbench-banner', updateHintFailed ? 'is-err' : 'is-ok')}
+          role="status"
+        >
+          {updateHint}
+        </div>
+      )}
+
+      {showUpdateBanner && updateState && (
+        <section
+          className={cx(
+            'wb-update-banner',
+            updateDoneVersion && 'is-ok',
+            !updateDoneVersion && updatePhase === 'error' && 'is-err',
+          )}
+          aria-label="客户端更新"
+        >
+          <div className="wb-update-head">
+            <span className="wb-update-icon" aria-hidden="true">
+              {updateDoneVersion ? (
+                <CheckCircle2 size={18} />
+              ) : updatePhase === 'error' ? (
+                <AlertTriangle size={18} />
+              ) : (
+                <Download size={18} />
+              )}
+            </span>
+            <div className="wb-update-title">
+              <strong>
+                {updateDoneVersion
+                  ? `已更新到 ${formatVersion(updateDoneVersion)}`
+                  : updateLatestVersion
+                    ? `发现新版本 ${formatVersion(updateLatestVersion)}`
+                    : '客户端更新'}
+              </strong>
+              <span>
+                当前版本 {formatVersion(updateState.currentVersion)}
+                {updateLatest?.publishedAt
+                  ? ` · 发布于 ${updateLatest.publishedAt.slice(0, 10)}`
+                  : ''}
+                {updateManual ? ' · 手动安装版，需要自己下载覆盖' : ''}
+              </span>
+            </div>
+            {updateMirrored && !updateDoneVersion && (
+              <span className="wb-update-mirror">国内镜像加速</span>
+            )}
+          </div>
+
+          {updateLatest?.notes && updateLatest.notes.length > 0 && !updateDoneVersion && (
+            <ul className="wb-update-notes">
+              {updateLatest.notes.map((note, index) => (
+                <li key={`${index}-${note}`}>{note}</li>
+              ))}
+            </ul>
+          )}
+
+          {updateDoneVersion && (
+            <p className="wb-update-hint" role="status">
+              新版本已经跑起来了，页面马上自动刷新。
+            </p>
+          )}
+
+          {!updateDoneVersion && updateRunning && (
+            <div className="wb-update-steps-row">
+              <ol className="wb-update-steps" aria-label="更新进度">
+                {UPDATE_STEP_LABELS.map((step, index) => {
+                  const activeStep = updateStepIndex(updatePhase);
+                  const done = activeStep >= 0 && index < activeStep;
+                  const active =
+                    activeStep >= 0 && index === activeStep && updatePhase !== 'ready_restart';
+                  return (
+                    <li
+                      key={step.phase}
+                      className={cx(done && 'is-done', active && 'is-active')}
+                      aria-current={active ? 'step' : undefined}
+                    >
+                      {step.label}
+                    </li>
+                  );
+                })}
+              </ol>
+              {updateProgress !== null && (
+                <div className="wb-update-progress" aria-hidden="true">
+                  <i style={{ width: `${Math.max(0, Math.min(100, updateProgress))}%` }} />
+                </div>
+              )}
+              <p className="wb-update-hint" role="status">
+                {updatePollStalled
+                  ? '重启比平时久一点。可以先刷新页面重新解锁，新版本应该已经在跑了。'
+                  : UPDATE_PHASE_LABELS[updatePhase]}
+              </p>
+            </div>
+          )}
+
+          {!updateDoneVersion && !updateRunning && updatePhase === 'error' && (
+            <div className="wb-update-error" role="alert">
+              <AlertTriangle size={15} />
+              <span>{describeUpdateError(updateState)}</span>
+            </div>
+          )}
+
+          {updateHint && (
+            <p className={cx('wb-update-hint', updateHintFailed && 'is-err')} role="alert">
+              {updateHint}
+            </p>
+          )}
+
+          {!updateDoneVersion && (
+            <div className="wb-update-actions">
+              {updateManual ? (
+                updateReleaseUrl ? (
+                  <a
+                    className="button button-primary"
+                    href={updateReleaseUrl}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                  >
+                    <Download size={16} /> 前往发布页下载
+                  </a>
+                ) : null
+              ) : updateLatestVersion && (updateState.updateAvailable || updateRunning) ? (
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={updateApplying || updatePhase === 'restarting'}
+                  onClick={() => void handleApplyUpdate()}
+                >
+                  <Download size={16} />
+                  {updatePhase === 'restarting'
+                    ? '正在重启…'
+                    : updateApplying
+                      ? '正在准备…'
+                      : updatePhase === 'error'
+                        ? '重试'
+                        : '立即更新并重启'}
+                </button>
+              ) : null}
+              {updatePhase === 'error' && updateState.rollbackAvailable && (
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  disabled={updateRollingBack}
+                  title={
+                    updateState.previousVersion
+                      ? `上一版是 ${formatVersion(updateState.previousVersion)}`
+                      : undefined
+                  }
+                  onClick={() => void handleRollbackUpdate()}
+                >
+                  {updateRollingBack ? '正在回滚…' : '回滚到上一版'}
+                </button>
+              )}
+              {updatePhase === 'error' &&
+                (updateManual || !updateLatestVersion || !updateState.updateAvailable) && (
+                  <button
+                    type="button"
+                    className="button button-ghost"
+                    disabled={updateChecking}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    <RefreshCw size={16} className={cx(updateChecking && 'spin')} /> 重新检查
+                  </button>
+                )}
+              <button
+                type="button"
+                className="button button-ghost"
+                disabled={updateDismissing || updateRunning}
+                onClick={() => void handleDismissUpdate()}
+              >
+                {updateDismissing ? '正在收起…' : '稍后提醒'}
+              </button>
+              {updateReleaseUrl && !updateManual && (
+                <a
+                  className="button button-ghost"
+                  href={updateReleaseUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                >
+                  查看更新详情
+                </a>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {notice && (
         <div className="workbench-banner is-ok" role="status">

@@ -23,6 +23,8 @@ import {
   type CollectionPortfolioSummary,
   type EnrichedCollectionEntry,
 } from '../apps/desktop/src/sidecar.ts';
+import { ClientUpdater } from '../apps/desktop/src/updater.ts';
+import type { ClientReleaseManifest, ClientUpdateState } from '../packages/shared/src/index.ts';
 import { exportPublicSnapshot, ingestObservations, openDb } from '../packages/local-db/src/index.ts';
 
 function tmpDir() {
@@ -2412,4 +2414,316 @@ test('unverified claim results never leak into wallet.json (P0-6)', async () => 
     await runtime.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/**
+ * 客户端更新（Wave 10）路由测试用的内存更新引擎替身：
+ * 只验证 sidecar 的路由 / ADR-1 / 409 互斥语义，不下载任何文件、不触网。
+ */
+function makeStubUpdater(version = '0.2.0') {
+  const latest = {
+    version,
+    tag: `v${version}`,
+    channel: 'stable' as const,
+    publishedAt: '2026-01-01T00:00:00.000Z',
+    notes: [],
+    releaseUrl: `https://github.com/alei37/cardradar-client/releases/tag/v${version}`,
+    assets: [],
+  };
+  let dismissed: string | null = null;
+  const calls = { check: 0, apply: 0, rollback: 0, dismiss: 0, stop: 0 };
+  const state = (): ClientUpdateState => ({
+    currentVersion: '0.1.0',
+    channel: 'stable',
+    mode: 'portable',
+    autoCheckEnabled: false,
+    updateAvailable: dismissed !== latest.version,
+    dismissedVersion: dismissed,
+    checkedAt: '2026-01-01T00:00:00.000Z',
+    phase: 'idle',
+    progressPercent: null,
+    message: null,
+    lastError: null,
+    latest,
+    rollbackAvailable: true,
+    previousVersion: '0.0.9',
+  });
+  const stub = {
+    autoCheckEnabled: false,
+    getState: () => state(),
+    checkForUpdate: async () => {
+      calls.check += 1;
+      return { ok: true, state: state() };
+    },
+    dismissVersion: (next: string | null) => {
+      calls.dismiss += 1;
+      dismissed = next;
+      return state();
+    },
+    applyUpdate: async () => {
+      calls.apply += 1;
+      return { ok: true, mode: 'portable' as const, version: latest.version, message: '更新已就绪', requiresRestart: true };
+    },
+    rollback: async () => {
+      calls.rollback += 1;
+      return {
+        ok: true,
+        mode: 'portable' as const,
+        version: '0.0.9',
+        message: '已回滚',
+        requiresRestart: true,
+        rolledBack: true,
+      };
+    },
+    stopBackgroundChecks: () => {
+      calls.stop += 1;
+    },
+  };
+  return { updater: stub as unknown as ClientUpdater, calls };
+}
+
+test('desktop update routes enforce ADR-1 and expose status / check / dismiss / manual apply', async () => {
+  const dir = tmpDir();
+  const dataDir = path.join(dir, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const manifest: ClientReleaseManifest = {
+    version: '0.2.0',
+    tag: 'v0.2.0',
+    channel: 'stable',
+    publishedAt: '2026-01-01T00:00:00.000Z',
+    notes: ['更新面板'],
+    releaseUrl: 'https://github.com/alei37/cardradar-client/releases/tag/v0.2.0',
+    assets: [],
+  };
+  const manifestRequests: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    manifestRequests.push(String(input));
+    return new Response(JSON.stringify(manifest), {
+      status: 200,
+      headers: { 'content-type': 'application/json', etag: '"u1"' },
+    });
+  }) as typeof fetch;
+  const updater = new ClientUpdater({
+    appRoot: path.join(dir, 'plain-app'),
+    dataDir,
+    cloudApiBase: 'https://cardradar.cc',
+    currentVersion: '0.1.0',
+    fetchImpl,
+    autoCheckEnabled: false,
+  });
+  const runtime = createDesktopRuntime({
+    dataDir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-update-adr',
+    updater,
+  });
+  const baseUrl = 'http://127.0.0.1:18787';
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-update-adr',
+    'content-type': 'application/json',
+  };
+  try {
+    assert.equal(runtime.updater, updater, '注入的更新引擎必须被 runtime 复用');
+
+    // ADR-1：缺 Token → 401；非法 Host / 跨站 Origin → 403。
+    const noAuth = await runtime.app.request(`${baseUrl}/api/local/update/status`, {
+      headers: { host: '127.0.0.1:18787' },
+    });
+    assert.equal(noAuth.status, 401);
+    const badHost = await runtime.app.request(`${baseUrl}/api/local/update/status`, {
+      headers: { host: 'evil.example.com', authorization: 'Bearer tok-update-adr' },
+    });
+    assert.equal(badHost.status, 403);
+    const badOrigin = await runtime.app.request(`${baseUrl}/api/local/update/status`, {
+      headers: { ...headers, origin: 'https://evil.example.com' },
+    });
+    assert.equal(badOrigin.status, 403);
+    const noAuthCheck = await runtime.app.request(`${baseUrl}/api/local/update/check`, {
+      method: 'POST',
+      headers: { host: '127.0.0.1:18787', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noAuthCheck.status, 401);
+
+    const statusRes = await runtime.app.request(`${baseUrl}/api/local/update/status`, { headers });
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { ok: boolean; state: ClientUpdateState };
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.state.currentVersion, '0.1.0');
+    assert.equal(statusJson.state.mode, 'manual');
+
+    const checkRes = await runtime.app.request(`${baseUrl}/api/local/update/check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(checkRes.status, 200);
+    const checkJson = (await checkRes.json()) as { ok: boolean; state: ClientUpdateState };
+    assert.equal(checkJson.ok, true);
+    assert.equal(checkJson.state.updateAvailable, true);
+    assert.equal(checkJson.state.latest?.version, '0.2.0');
+    assert.equal(manifestRequests.length, 1);
+
+    const dismissRes = await runtime.app.request(`${baseUrl}/api/local/update/dismiss`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ version: '0.2.0' }),
+    });
+    assert.equal(dismissRes.status, 200);
+    const dismissed = (await dismissRes.json()) as { state: ClientUpdateState };
+    assert.equal(dismissed.state.updateAvailable, false);
+    assert.equal(dismissed.state.dismissedVersion, '0.2.0');
+
+    const invalidDismiss = await runtime.app.request(`${baseUrl}/api/local/update/dismiss`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(invalidDismiss.status, 400);
+
+    const clearRes = await runtime.app.request(`${baseUrl}/api/local/update/dismiss`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ version: null }),
+    });
+    assert.equal(clearRes.status, 200);
+    assert.equal(((await clearRes.json()) as { state: ClientUpdateState }).state.updateAvailable, true);
+
+    // 非便携 / 非 Git 安装：apply 必须回退手动下载，且绝不发起下载请求。
+    const applyRes = await runtime.app.request(`${baseUrl}/api/local/update/apply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ restart: true }),
+    });
+    assert.equal(applyRes.status, 502);
+    const applyJson = (await applyRes.json()) as {
+      ok: boolean;
+      message?: string;
+      error: { code: string; message: string };
+    };
+    assert.equal(applyJson.ok, false);
+    assert.equal(applyJson.error.code, 'MANUAL_UPDATE_REQUIRED');
+    assert.match(applyJson.error.message, /不支持一键更新/);
+    // 工作台直接展示顶层 message，错误响应必须同时带出来。
+    assert.match(applyJson.message ?? '', /不支持一键更新/);
+    assert.equal(manifestRequests.length, 1, 'apply 失败时不得偷偷下载');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop update apply/rollback return 409 while pdd operation is busy and restart fires after the response', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  adapter.claimDelayMs = 80;
+  adapter.entryCoupons.coupon_center = [memoryCoupon('update-busy-1', 10, { status: 'pending_claim' })];
+  const { updater, calls } = makeStubUpdater();
+  let restartCalls = 0;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-update-busy',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+    updater,
+    onRequestRestart: () => {
+      restartCalls += 1;
+    },
+  });
+  const baseUrl = 'http://127.0.0.1:18787';
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-update-busy',
+    'content-type': 'application/json',
+  };
+  try {
+    const runPromise = runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    // 等领券任务真正拿到浏览器互斥门。
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    for (const pathname of ['/api/local/update/apply', '/api/local/update/rollback']) {
+      const res = await runtime.app.request(`${baseUrl}${pathname}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ restart: true }),
+      });
+      assert.equal(res.status, 409, `${pathname} 在领券进行中必须返回 409`);
+      const payload = (await res.json()) as { ok: boolean; error: { code: string; message: string } };
+      assert.equal(payload.ok, false);
+      assert.equal(payload.error.code, 'PDD_OPERATION_BUSY');
+      assert.match(payload.error.message, /扫码|领券/);
+      const topMessage = (payload as { message?: string }).message ?? '';
+      assert.match(topMessage, /扫码|领券/, '409 必须给工作台可直接展示的中文提示');
+    }
+    assert.equal(calls.apply, 0, '拼多多操作进行中绝不执行更新');
+    assert.equal(calls.rollback, 0, '拼多多操作进行中绝不执行回滚');
+
+    const runRes = await runPromise;
+    assert.equal(runRes.status, 200);
+
+    const applyRes = await runtime.app.request(`${baseUrl}/api/local/update/apply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ restart: true }),
+    });
+    assert.equal(applyRes.status, 200);
+    // 响应发出之后才允许触发重启（工作台先收到「更新已就绪」）。
+    assert.equal(restartCalls, 0, '重启必须在响应发出后异步触发');
+    const applyJson = (await applyRes.json()) as {
+      ok: boolean;
+      restartRequested: boolean;
+      result: { version: string };
+    };
+    assert.equal(applyJson.ok, true);
+    assert.equal(applyJson.restartRequested, true);
+    assert.equal(applyJson.result.version, '0.2.0');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(restartCalls, 1, 'restart: true 时必须在响应后触发一次重启');
+
+    const rollbackRes = await runtime.app.request(`${baseUrl}/api/local/update/rollback`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ restart: true }),
+    });
+    assert.equal(rollbackRes.status, 200);
+    const rollbackJson = (await rollbackRes.json()) as {
+      ok: boolean;
+      restartRequested: boolean;
+      result: { version: string };
+    };
+    assert.equal(rollbackJson.ok, true);
+    assert.equal(rollbackJson.result.version, '0.0.9');
+    assert.equal(rollbackJson.restartRequested, true);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(restartCalls, 2, 'rollback restart:true 同样必须在响应后触发重启');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop runtime starts and stops the background update timer when autoCheckUpdates is on', async () => {
+  const dir = tmpDir();
+  const runtime = createDesktopRuntime({
+    dataDir: path.join(dir, 'data'),
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-update-timer',
+    currentVersion: '0.1.0',
+    autoCheckUpdates: true,
+    updateManifestUrl: 'https://cardradar.cc/api/client/latest',
+  });
+  try {
+    // 首检延迟 5s（unref 定时器），构造后立即处于运行状态但不会拖慢启动。
+    assert.equal(runtime.updater.backgroundChecksRunning, true);
+  } finally {
+    await runtime.close();
+  }
+  assert.equal(runtime.updater.backgroundChecksRunning, false, 'runtime.close() 必须停掉后台更新定时器');
+  fs.rmSync(dir, { recursive: true, force: true });
 });
