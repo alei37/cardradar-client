@@ -5,8 +5,9 @@
  * - `baseline` 来自云端公开观测，全员一致，`subsidyPrice` 是叠券基数；
  * - `wallet` 是用户本机券包，只在本地参与计算，结果绝不回传云端。
  *
- * M2.1 / M2.2 只处理平台级券（`platform_subsidy` / `promo_general` / `regional` /
- * `checkin` / `egg_smash`），按 ADR-4 **忽略店铺券 `shop`**；
+ * 只处理平台级券（`platform_subsidy` / `promo_general` / `regional` /
+ * `checkin` / `egg_smash`）：前三类同属平台主券互斥池，一单最多生效 1 张；
+ * 小额红包仅 `stackable === true` 时可与主券叠加。按 ADR-4 **忽略店铺券 `shop`**；
  * `payment_instant`（支付立减）只提示、不参与扣减。
  */
 import { createHash } from 'node:crypto';
@@ -31,6 +32,19 @@ export const PLATFORM_COUPON_ORDER: CouponType[] = [
   'checkin',
   'egg_smash',
 ];
+
+/**
+ * 平台主券类型：这三类无论 `type` 是否相同、`stackable` 怎么标，
+ * 都进入**同一个全局互斥池**，一笔订单最多只能生效 1 张（按抵扣金额择优）。
+ */
+export const PLATFORM_MAIN_COUPON_TYPES = new Set<CouponType>([
+  'platform_subsidy',
+  'promo_general',
+  'regional',
+]);
+
+/** 小额红包类型：仅 `stackable === true` 时允许与主券叠加，且每类最多 1 张。 */
+const STACKABLE_BONUS_TYPES: CouponType[] = ['checkin', 'egg_smash'];
 
 /** M2.1/M2.2 明确不参与计算的券类型。 */
 export const EXCLUDED_COUPON_TYPES: CouponType[] = ['shop', 'payment_instant'];
@@ -90,12 +104,16 @@ function describe(item: CouponItem, discount: number, base: number): string {
 }
 
 /**
- * 择优组合：按类型优先级 → 抵扣金额倒序贪心。
- * 遵循设计文档 1.2 节规则 5：
- * - `stackable === false` 的券不能与同类型其他券叠加（同类型最多命中一张）；
- * - `stackable === true` 的券允许在同类型内继续叠加，直到抵扣达底价 0.01 元。
+ * 择优组合（真实拼多多结算口径）：
+ * - `platform_subsidy` / `promo_general` / `regional` 全部属于平台主券互斥池，
+ *   不管 `stackable` 怎么标、`type` 是否不同，一笔订单只保留抵扣金额最高的 1 张；
+ *   同额时按 `PLATFORM_COUPON_ORDER` 优先级（`platform_subsidy > promo_general > regional`）。
+ * - `checkin` / `egg_smash` 只有 `stackable === true` 才允许与主券叠加，且每类最多 1 张；
+ *   `stackable === false` 的小额红包也进入主券互斥池择优，不与主券叠加。
+ * - 命中主券的 `reason` 会写明被同池淘汰的券，避免用户误以为两张平台券都生效了。
  */
 function selectCoupons(items: CouponItem[], base: number): AppliedCoupon[] {
+  const rank = (type: CouponType): number => PLATFORM_COUPON_ORDER.indexOf(type);
   const candidates = items
     // ADR-4：店铺券即使被误标成平台券类型，只要 scope=shop 也一律不参与券后价。
     .filter((item) => item.scope !== 'shop')
@@ -103,31 +121,57 @@ function selectCoupons(items: CouponItem[], base: number): AppliedCoupon[] {
     .map((item) => ({ item, discount: couponDiscount(item, base) }))
     .filter((entry) => entry.discount > 0);
 
-  const rank = (type: CouponType): number => PLATFORM_COUPON_ORDER.indexOf(type);
-  candidates.sort((a, b) => rank(a.item.type) - rank(b.item.type) || b.discount - a.discount);
+  type Candidate = (typeof candidates)[number];
 
-  const usedTypes = new Set<CouponType>();
-  const lockedTypes = new Set<CouponType>();
+  const inMainPool = (item: CouponItem): boolean =>
+    PLATFORM_MAIN_COUPON_TYPES.has(item.type) ||
+    (STACKABLE_BONUS_TYPES.includes(item.type) && !item.stackable);
+
+  // 全局主券池：金额优先，同额按类型优先级，再按 id 稳定排序。
+  const pool = candidates
+    .filter((entry) => inMainPool(entry.item))
+    .sort(
+      (a, b) =>
+        b.discount - a.discount ||
+        rank(a.item.type) - rank(b.item.type) ||
+        a.item.id.localeCompare(b.item.id),
+    );
+  const poolWinner = pool[0] ?? null;
+  const poolLosers = pool.slice(1);
+
+  // 可叠加的小额红包：每类最多 1 张；若同类型已作为主券池赢家生效，就不再叠第二张。
+  const stackableWinners = STACKABLE_BONUS_TYPES.flatMap((type) => {
+    if (poolWinner?.item.type === type) return [];
+    const best = candidates
+      .filter((entry) => entry.item.type === type && entry.item.stackable)
+      .sort((a, b) => b.discount - a.discount || a.item.id.localeCompare(b.item.id))[0];
+    return best ? [best] : [];
+  }).sort((a, b) => rank(a.item.type) - rank(b.item.type));
+
+  const ordered: Array<{ item: CouponItem; discount: number; losers: Candidate[] }> = [
+    ...(poolWinner ? [{ ...poolWinner, losers: poolLosers }] : []),
+    ...stackableWinners.map((entry) => ({ ...entry, losers: [] as Candidate[] })),
+  ];
+
   const applied: AppliedCoupon[] = [];
   let total = 0;
-  for (const { item, discount } of candidates) {
-    if (lockedTypes.has(item.type)) continue;
-    if (!item.stackable && usedTypes.has(item.type)) continue;
+  for (const entry of ordered) {
     const remainingBudget = round2(base - total);
     if (remainingBudget <= 0.01) break;
-    const effective = Math.min(discount, remainingBudget - 0.01);
+    const effective = Math.min(entry.discount, remainingBudget - 0.01);
     if (effective <= 0) continue;
-    usedTypes.add(item.type);
-    if (!item.stackable) lockedTypes.add(item.type);
     total = round2(total + effective);
+    const loserText = entry.losers.map((loser) => `「${loser.item.title}」`).join('、');
+    const mutexNote =
+      entry.losers.length > 0 ? `；同池互斥已自动择优，未与${loserText}叠加` : '';
     applied.push({
-      couponId: item.id,
-      type: item.type,
-      title: item.title,
+      couponId: entry.item.id,
+      type: entry.item.type,
+      title: entry.item.title,
       discount: round2(effective),
-      threshold: item.threshold,
+      threshold: entry.item.threshold,
       thresholdSatisfied: true,
-      reason: describe(item, effective, base),
+      reason: `${describe(entry.item, effective, base)}${mutexNote}`,
     });
   }
   return applied;

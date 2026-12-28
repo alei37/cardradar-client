@@ -209,15 +209,16 @@ test('wallet fingerprint tracks wallet changes', () => {
   assert.equal(walletFingerprint(null), 'empty');
 });
 
-test('stackable flag allows stacking same-type coupons while non-stackable caps at one', () => {
+test('stackable bonuses stack with the main pool but at most one per bonus type', () => {
   const stackableRes = estimate({
     wallet: wallet([
       coupon({ id: 'chk-1', type: 'checkin', title: '签到券A', amount: 5, threshold: 0, stackable: true }),
       coupon({ id: 'chk-2', type: 'checkin', title: '签到券B', amount: 3, threshold: 0, stackable: true }),
     ]),
   });
-  assert.equal(stackableRes.applied.length, 2);
-  assert.equal(stackableRes.estimatedSavings, 8);
+  assert.equal(stackableRes.applied.length, 1);
+  assert.equal(stackableRes.applied[0]!.couponId, 'chk-1');
+  assert.equal(stackableRes.estimatedSavings, 5);
 
   const exclusiveRes = estimate({
     wallet: wallet([
@@ -227,6 +228,184 @@ test('stackable flag allows stacking same-type coupons while non-stackable caps 
   });
   assert.equal(exclusiveRes.applied.length, 1);
   assert.equal(exclusiveRes.estimatedSavings, 30);
+});
+
+test('百亿会员券（promo_general）与百亿消费券（platform_subsidy）绝不叠加，自动保留省得更多的一张', () => {
+  const at320 = estimate({
+    baseline: { ...BASELINE, subsidyPrice: 320 },
+    wallet: wallet([
+      coupon({
+        id: 'promo-300-50',
+        type: 'promo_general',
+        title: 'V3 百亿会员券 满300减50',
+        amount: 50,
+        threshold: 300,
+        stackable: true,
+      }),
+      coupon({
+        id: 'subsidy-90',
+        type: 'platform_subsidy',
+        title: '百亿消费券 9折',
+        discountKind: 'percent',
+        amount: null,
+        percent: 10,
+        maxDiscount: 50,
+        threshold: 0,
+        stackable: true,
+      }),
+    ]),
+  });
+  assert.equal(at320.applied.length, 1, '同池互斥，绝不能两张平台券一起抵扣');
+  assert.equal(at320.applied[0]!.couponId, 'promo-300-50');
+  assert.equal(at320.applied[0]!.type, 'promo_general');
+  assert.equal(at320.estimatedSavings, 50);
+  assert.equal(at320.estimatedFinalPrice, 270);
+  assert.match(at320.applied[0]!.reason, /同池互斥已自动择优/);
+  assert.match(at320.applied[0]!.reason, /未与「百亿消费券 9折」叠加/);
+
+  // 268 元：8.5 折消费券省 40.2，比 30 元大促券省得多，这次保留消费券。
+  const at268 = estimate({
+    wallet: wallet([
+      coupon({
+        id: 'promo-200-30',
+        type: 'promo_general',
+        title: '大促平台券 满200减30',
+        amount: 30,
+        threshold: 200,
+        stackable: true,
+      }),
+      coupon({
+        id: 'subsidy-85',
+        type: 'platform_subsidy',
+        title: '百亿消费券 8.5折',
+        discountKind: 'percent',
+        amount: null,
+        percent: 15,
+        maxDiscount: 50,
+        threshold: 0,
+        stackable: true,
+      }),
+    ]),
+  });
+  assert.equal(at268.applied.length, 1);
+  assert.equal(at268.applied[0]!.couponId, 'subsidy-85');
+  assert.equal(at268.applied[0]!.type, 'platform_subsidy');
+  assert.equal(at268.estimatedSavings, 40.2);
+  assert.equal(at268.estimatedFinalPrice, 227.8);
+  assert.match(at268.applied[0]!.reason, /未与「大促平台券 满200减30」叠加/);
+});
+
+test('同额平台主券按 platform_subsidy > promo_general > regional 优先级择优', () => {
+  const result = estimate({
+    baseline: { ...BASELINE, subsidyPrice: 500 },
+    wallet: wallet([
+      coupon({
+        id: 'regional-50',
+        type: 'regional',
+        title: '地区补贴券',
+        amount: 50,
+        threshold: 0,
+        stackable: true,
+      }),
+      coupon({
+        id: 'promo-50',
+        type: 'promo_general',
+        title: '大促平台券',
+        amount: 50,
+        threshold: 0,
+        stackable: true,
+      }),
+      coupon({
+        id: 'subsidy-50',
+        type: 'platform_subsidy',
+        title: '百亿消费券 9折',
+        discountKind: 'percent',
+        amount: null,
+        percent: 10,
+        maxDiscount: 50,
+        threshold: 0,
+        stackable: true,
+      }),
+    ]),
+  });
+  assert.equal(result.applied.length, 1);
+  assert.equal(result.applied[0]!.couponId, 'subsidy-50');
+  assert.equal(result.applied[0]!.type, 'platform_subsidy');
+  assert.equal(result.estimatedSavings, 50);
+  assert.match(result.applied[0]!.reason, /未与「大促平台券」、「地区补贴券」叠加/);
+});
+
+test('不可叠加的签到红包也进主券池择优；可叠加红包每类最多 1 张', () => {
+  const nonStackable = estimate({
+    wallet: wallet([
+      coupon({
+        id: 'promo-1',
+        type: 'promo_general',
+        title: '大促平台券',
+        amount: 30,
+        threshold: 200,
+        stackable: false,
+      }),
+      coupon({
+        id: 'chk-1',
+        type: 'checkin',
+        title: '签到红包',
+        amount: 20,
+        threshold: 0,
+        stackable: false,
+      }),
+    ]),
+  });
+  assert.equal(nonStackable.applied.length, 1);
+  assert.equal(nonStackable.applied[0]!.couponId, 'promo-1');
+  assert.equal(nonStackable.estimatedSavings, 30);
+  assert.match(nonStackable.applied[0]!.reason, /同池互斥已自动择优/);
+
+  const checkinWins = estimate({
+    wallet: wallet([
+      coupon({
+        id: 'promo-1',
+        type: 'promo_general',
+        title: '大促平台券',
+        amount: 30,
+        threshold: 200,
+        stackable: false,
+      }),
+      coupon({
+        id: 'chk-1',
+        type: 'checkin',
+        title: '签到红包',
+        amount: 40,
+        threshold: 0,
+        stackable: false,
+      }),
+    ]),
+  });
+  assert.equal(checkinWins.applied.length, 1);
+  assert.equal(checkinWins.applied[0]!.couponId, 'chk-1');
+  assert.equal(checkinWins.estimatedSavings, 40);
+
+  const stackable = estimate({
+    wallet: wallet([
+      coupon({
+        id: 'promo-1',
+        type: 'promo_general',
+        title: '大促平台券',
+        amount: 30,
+        threshold: 200,
+        stackable: true,
+      }),
+      coupon({ id: 'chk-1', type: 'checkin', amount: 5, threshold: 0, stackable: true }),
+      coupon({ id: 'chk-2', type: 'checkin', amount: 8, threshold: 0, stackable: true }),
+      coupon({ id: 'egg-1', type: 'egg_smash', amount: 3, threshold: 0, stackable: true }),
+    ]),
+  });
+  assert.deepEqual(
+    stackable.applied.map((entry) => entry.couponId),
+    ['promo-1', 'chk-2', 'egg-1'],
+  );
+  assert.equal(stackable.estimatedSavings, 41);
+  assert.equal(stackable.estimatedFinalPrice, 227);
 });
 
 test('isPersonalized is true only for applied coupons or a bound non-empty wallet', () => {

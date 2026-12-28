@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  PLATFORM_MAIN_POOL_NOTE,
   bestStackPrice,
   couponSaving,
+  evaluateCouponSelection,
   SUBSIDY_PLATFORM_COUPONS,
   withStackedFields,
 } from '../packages/shared/src/coupons.ts';
@@ -32,6 +34,9 @@ const EXPECTED_COUPONS = [
     percent: undefined,
     cap: undefined,
     requirement: 'V3 会员 + 500 积分兑换（每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'member_v3',
   },
   {
     id: 'v3-300-40',
@@ -41,6 +46,9 @@ const EXPECTED_COUPONS = [
     percent: undefined,
     cap: undefined,
     requirement: 'V3 限时大额券包免费领',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'member_v3',
   },
   {
     id: 'points-200-30',
@@ -50,6 +58,9 @@ const EXPECTED_COUPONS = [
     percent: undefined,
     cap: undefined,
     requirement: '300 积分兑换（全员可换，每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'points-100-15',
@@ -59,6 +70,9 @@ const EXPECTED_COUPONS = [
     percent: undefined,
     cap: undefined,
     requirement: '150 积分兑换（全员可换，每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'points-30-5',
@@ -68,6 +82,9 @@ const EXPECTED_COUPONS = [
     percent: undefined,
     cap: undefined,
     requirement: '50 积分兑换（全员可换，每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'points-0-5',
@@ -77,6 +94,9 @@ const EXPECTED_COUPONS = [
     percent: undefined,
     cap: undefined,
     requirement: '100 积分兑换（每晚21:00抢）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'v3-999-99',
@@ -86,6 +106,9 @@ const EXPECTED_COUPONS = [
     percent: undefined,
     cap: undefined,
     requirement: 'V3 会员 + 700 积分兑换（多张合买可用）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'member_v3',
   },
   {
     id: 'subsidy-85',
@@ -95,6 +118,9 @@ const EXPECTED_COUPONS = [
     percent: 0.15,
     cap: 50,
     requirement: '百亿消费券页领取（最高减50，部分指定商品可用）',
+    pool: 'platform_main',
+    availability: 'partial',
+    category: 'consumption',
   },
   {
     id: 'subsidy-90',
@@ -104,6 +130,9 @@ const EXPECTED_COUPONS = [
     percent: 0.1,
     cap: 50,
     requirement: '百亿消费券页领取（最高减50，部分指定商品可用）',
+    pool: 'platform_main',
+    availability: 'partial',
+    category: 'consumption',
   },
 ];
 
@@ -122,7 +151,17 @@ test('平台券表与实拍档位一致，且全部是单买直用（prorated: f
     assert.equal(rule.cap, expected.cap);
     assert.equal(rule.prorated, false);
     assert.equal(rule.requirement, expected.requirement);
+    assert.equal(rule.pool, expected.pool);
+    assert.equal(rule.availability, expected.availability);
+    assert.equal(rule.category, expected.category);
   }
+  // 9 张平台券全部属于同一个主券池，一单只能生效 1 张。
+  assert.ok(SUBSIDY_PLATFORM_COUPONS.every((rule) => rule.pool === 'platform_main'));
+  // 只有百亿消费券是「部分指定商品可用」，会员券与积分券全商品通用。
+  assert.deepEqual(
+    SUBSIDY_PLATFORM_COUPONS.filter((rule) => rule.availability === 'partial').map((rule) => rule.id),
+    ['subsidy-85', 'subsidy-90'],
+  );
 });
 
 test('couponSaving：没到门槛默认 0，只有 allowProrate 才折算凑单参考', () => {
@@ -153,6 +192,9 @@ test('couponSaving：没到门槛默认 0，只有 allowProrate 才折算凑单�
     amount: 50,
     prorated: true,
     requirement: '测试用',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'member_v3',
   };
   assert.equal(couponSaving(proratedRule, 150), 25);
   assert.equal(couponSaving({ ...proratedRule, amount: 0 }, 150), 0);
@@ -342,6 +384,145 @@ test('¥1200：V3 满999减99 省 99，支配全部折扣券封顶 50', () => {
     'points-0-5',
   ]);
   assert.equal(price.topUpOption, null);
+});
+
+test('bestStackPrice：新增 universalCoupon 与互斥说明，不改变既有主价契约', () => {
+  const at214 = bestStackPrice(214, 'subsidy');
+  assert.ok(at214);
+  assert.equal(at214.coupon?.id, 'subsidy-85');
+  assert.equal(at214.universalCoupon?.id, 'points-200-30');
+  assert.equal(at214.exclusivityNote, PLATFORM_MAIN_POOL_NOTE);
+  assert.match(at214.note, /部分指定商品可用/);
+  assert.match(at214.exclusivityNote, /一单仅 1 张生效，不可叠加/);
+
+  const at305 = bestStackPrice(305, 'subsidy');
+  assert.ok(at305);
+  assert.equal(at305.coupon?.id, 'v3-300-50');
+  assert.equal(at305.universalCoupon?.id, 'v3-300-50');
+
+  const regular = bestStackPrice(214, 'regular');
+  assert.ok(regular);
+  assert.equal(regular.universalCoupon, null);
+  assert.equal(regular.exclusivityNote, PLATFORM_MAIN_POOL_NOTE);
+});
+
+test('evaluateCouponSelection：平台主券池严格互斥，只保留省钱最多的一张', () => {
+  // 300 元：V3 满300减50 省 50，8.5 折省 45，保留 V3。
+  const at300 = evaluateCouponSelection(300, ['v3-300-50', 'subsidy-85']);
+  assert.ok(at300);
+  assert.equal(at300.applied?.id, 'v3-300-50');
+  assert.equal(at300.applied?.saving, 50);
+  assert.equal(at300.bestPrice, 250);
+  assert.deepEqual(
+    at300.conflicts.map((conflict) => conflict.id),
+    ['subsidy-85'],
+  );
+  assert.match(at300.conflicts[0]!.reason, /同属百亿平台主券池/);
+  assert.match(at300.conflicts[0]!.reason, /V3 满300减50/);
+  assert.match(at300.conflicts[0]!.reason, /不可叠加/);
+  assert.equal(at300.exclusivityNote, PLATFORM_MAIN_POOL_NOTE);
+
+  // 214 元：8.5 折省 32.1，比满200减30（30）省得多，保留消费券。
+  const at214 = evaluateCouponSelection(214, ['points-200-30', 'subsidy-85']);
+  assert.ok(at214);
+  assert.equal(at214.applied?.id, 'subsidy-85');
+  assert.equal(at214.applied?.saving, 32.1);
+  assert.equal(at214.bestPrice, 181.9);
+  assert.deepEqual(
+    at214.conflicts.map((conflict) => conflict.id),
+    ['points-200-30'],
+  );
+  assert.match(at214.conflicts[0]!.reason, /百亿消费券 8.5 折/);
+
+  // 同额时按券表顺序：满100减15 排在 8.5 折之前。
+  const at100 = evaluateCouponSelection(100, ['subsidy-85', 'points-100-15']);
+  assert.ok(at100);
+  assert.equal(at100.applied?.id, 'points-100-15');
+  assert.equal(at100.applied?.saving, 15);
+  assert.deepEqual(
+    at100.conflicts.map((conflict) => conflict.id),
+    ['subsidy-85'],
+  );
+});
+
+test('evaluateCouponSelection：主券只能 1 张，但可与店铺立减、支付立减跨层叠加', () => {
+  const result = evaluateCouponSelection(214, ['subsidy-85', 'points-200-30'], {
+    shopDiscount: 10,
+    paymentDiscount: 5,
+  });
+  assert.ok(result);
+  assert.equal(result.applied?.id, 'subsidy-85');
+  assert.equal(result.shopDiscount, 10);
+  assert.equal(result.paymentDiscount, 5);
+  assert.equal(result.bestPrice, 166.9);
+  assert.equal(result.saving, 47.1);
+  // 冲突仍然只有另一张平台主券，不会因为跨层叠加而变化。
+  assert.deepEqual(
+    result.conflicts.map((conflict) => conflict.id),
+    ['points-200-30'],
+  );
+
+  // 店铺立减 + 支付立减超过页面价时，不会算成负数。
+  const floored = evaluateCouponSelection(30, ['points-0-5'], {
+    shopDiscount: 20,
+    paymentDiscount: 20,
+  });
+  assert.ok(floored);
+  assert.equal(floored.bestPrice, 0);
+  assert.equal(floored.saving, 30);
+});
+
+test('evaluateCouponSelection：普通店铺拦截百亿补贴券，但允许店铺立减与支付立减', () => {
+  const regular = evaluateCouponSelection(214, ['subsidy-85', 'v3-300-50'], {
+    shopKind: 'regular',
+    shopDiscount: 8,
+    paymentDiscount: 2,
+  });
+  assert.ok(regular);
+  assert.equal(regular.applied, null);
+  assert.equal(regular.conflicts.length, 0);
+  assert.deepEqual(
+    regular.unavailable.map((item) => item.id),
+    ['v3-300-50', 'subsidy-85'],
+  );
+  assert.ok(regular.unavailable.every((item) => /普通店铺/.test(item.reason)));
+  assert.equal(regular.bestPrice, 204);
+  assert.equal(regular.saving, 10);
+});
+
+test('evaluateCouponSelection：通用券保底价与指定商品消费券价分开呈现', () => {
+  const result = evaluateCouponSelection(214, ['points-200-30', 'subsidy-85']);
+  assert.ok(result);
+  assert.equal(result.universalCoupon?.id, 'points-200-30');
+  assert.equal(result.universalPrice, 184);
+  assert.equal(result.consumptionCoupon?.id, 'subsidy-85');
+  assert.equal(result.consumptionPrice, 181.9);
+  assert.equal(result.applied?.id, 'subsidy-85');
+  assert.equal(result.bestPrice, 181.9);
+
+  const universalOnly = evaluateCouponSelection(214, ['points-200-30']);
+  assert.ok(universalOnly);
+  assert.equal(universalOnly.consumptionCoupon, null);
+  assert.equal(universalOnly.consumptionPrice, null);
+  assert.equal(universalOnly.universalPrice, 184);
+});
+
+test('evaluateCouponSelection：未达门槛的勾选进入 unavailable 而不是互斥冲突', () => {
+  const result = evaluateCouponSelection(214, ['v3-300-50', 'points-200-30']);
+  assert.ok(result);
+  assert.equal(result.applied?.id, 'points-200-30');
+  assert.deepEqual(result.conflicts, []);
+  assert.deepEqual(
+    result.unavailable.map((item) => item.id),
+    ['v3-300-50'],
+  );
+  assert.match(result.unavailable[0]!.reason, /未达到满 300 元门槛/);
+});
+
+test('evaluateCouponSelection：非法价格返回 null', () => {
+  assert.equal(evaluateCouponSelection(0, ['subsidy-85']), null);
+  assert.equal(evaluateCouponSelection(-1, ['subsidy-85']), null);
+  assert.equal(evaluateCouponSelection(Number.NaN, ['subsidy-85']), null);
 });
 
 test('普通店铺不套用百亿补贴平台券', () => {

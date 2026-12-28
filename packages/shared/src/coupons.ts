@@ -1,7 +1,15 @@
 import { round2 } from './price.js';
 
 /**
- * 拼多多「百亿补贴」里卡带能直用的平台券（彼此互斥：同一单只能生效一张，取优惠最大的）。
+ * 拼多多「百亿补贴」里卡带能直用的平台券。
+ *
+ * 真实结算规则（2026-12-28 App 实拍核对）：
+ *   - 百亿会员券 / 百亿积分券 / 百亿消费券 / 地区补贴券 / 大促平台券
+ *     全部属于 `platform_main` 平台主券池，**同一笔订单只能生效 1 张**，系统自动取省钱最多的。
+ *   - 商家侧店铺券 / 商品立减属于 `shop_promo`，是否开放因商品而异，可与 1 张平台主券叠加。
+ *   - 收银台支付立减属于 `payment_instant`，结算最后一步叠加，通常只有几元。
+ *   - 普通「省钱月卡」通用满减券在百亿补贴商品上通常不适用。
+ *
  * 档位按 2026-12-28 拼多多 App 实拍核对：全部是「单买直用」的券，
  * 页面价没到门槛就是没到，默认不做凑单折算（见 `couponSaving` 的 `allowProrate`）。
  *   - V3 会员：满 300 减 50（积分兑换）、满 300 减 40（券包免费领）、满 999 减 99
@@ -10,6 +18,14 @@ import { round2 } from './price.js';
  * 店铺券 / 月卡券 / 限时折扣券（7 折、7.5 折等）不在这里计入，
  * 它们是否可用因商品而异，页面会提示以结算页为准。
  */
+export type PlatformCouponPool = 'platform_main' | 'shop_promo' | 'payment_instant';
+
+/** `universal` = 全商品通用；`partial` = 仅部分指定商品可用（如百亿消费券 8.5/9 折）。 */
+export type PlatformCouponAvailability = 'universal' | 'partial';
+
+/** 券的归属类别：百亿会员券 / 积分券 / 百亿消费券。 */
+export type PlatformCouponCategory = 'member_v3' | 'points' | 'consumption';
+
 export interface PlatformCouponRule {
   id: string;
   label: string;
@@ -28,7 +44,17 @@ export interface PlatformCouponRule {
   prorated: boolean;
   /** 领取条件，给用户看清楚前提。 */
   requirement: string;
+  /** 券所属的结算层级。同一 `platform_main` 池内的券严格互斥，一单只能生效 1 张。 */
+  pool: PlatformCouponPool;
+  /** 全商品通用，还是仅部分指定商品可用。 */
+  availability: PlatformCouponAvailability;
+  /** 百亿会员券 / 积分券 / 百亿消费券。 */
+  category: PlatformCouponCategory;
 }
+
+/** 平台主券互斥池的统一口径说明。 */
+export const PLATFORM_MAIN_POOL_NOTE =
+  '百亿会员券、百亿消费券与积分券同属平台主券池，一单仅 1 张生效，不可叠加';
 
 export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
   {
@@ -38,6 +64,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     amount: 50,
     prorated: false,
     requirement: 'V3 会员 + 500 积分兑换（每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'member_v3',
   },
   {
     id: 'v3-300-40',
@@ -46,6 +75,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     amount: 40,
     prorated: false,
     requirement: 'V3 限时大额券包免费领',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'member_v3',
   },
   {
     id: 'points-200-30',
@@ -54,6 +86,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     amount: 30,
     prorated: false,
     requirement: '300 积分兑换（全员可换，每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'points-100-15',
@@ -62,6 +97,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     amount: 15,
     prorated: false,
     requirement: '150 积分兑换（全员可换，每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'points-30-5',
@@ -70,6 +108,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     amount: 5,
     prorated: false,
     requirement: '50 积分兑换（全员可换，每周2次）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'points-0-5',
@@ -78,6 +119,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     amount: 5,
     prorated: false,
     requirement: '100 积分兑换（每晚21:00抢）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'points',
   },
   {
     id: 'v3-999-99',
@@ -86,6 +130,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     amount: 99,
     prorated: false,
     requirement: 'V3 会员 + 700 积分兑换（多张合买可用）',
+    pool: 'platform_main',
+    availability: 'universal',
+    category: 'member_v3',
   },
   {
     id: 'subsidy-85',
@@ -96,6 +143,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     cap: 50,
     prorated: false,
     requirement: '百亿消费券页领取（最高减50，部分指定商品可用）',
+    pool: 'platform_main',
+    availability: 'partial',
+    category: 'consumption',
   },
   {
     id: 'subsidy-90',
@@ -106,6 +156,9 @@ export const SUBSIDY_PLATFORM_COUPONS: PlatformCouponRule[] = [
     cap: 50,
     prorated: false,
     requirement: '百亿消费券页领取（最高减50，部分指定商品可用）',
+    pool: 'platform_main',
+    availability: 'partial',
+    category: 'consumption',
   },
 ];
 
@@ -144,11 +197,62 @@ export interface StackedPrice {
   directOptions: AppliedCoupon[];
   /** 可选凑单参考（仅百亿补贴 ¥150–¥299），不覆盖主 stackedPrice。 */
   topUpOption: TopUpOption | null;
+  /**
+   * 仅在全商品通用的百亿会员券 / 积分券里取最优（不含仅部分商品可用的百亿消费券）。
+   * 用于给用户一个「不挑商品也能拿到」的保底参考价。
+   */
+  universalCoupon: AppliedCoupon | null;
+  /** 平台主券池互斥说明，UI 必须随价格一起展示。 */
+  exclusivityNote: string;
 }
 
 export interface CouponSavingOptions {
   /** 页面价没到门槛时，是否按 页面价/门槛 折算（凑单参考口径），默认 false。 */
   allowProrate?: boolean;
+}
+
+/** 被自动排斥 / 不可用的券及其中文原因。 */
+export interface CouponConflict {
+  id: string;
+  label: string;
+  reason: string;
+}
+
+export interface CouponSelectionExtras {
+  /** 可选：商家侧店铺券 / 商品立减（元）。 */
+  shopDiscount?: number;
+  /** 可选：收银台支付立减（元），结算最后一步叠加。 */
+  paymentDiscount?: number;
+  /** 默认 `subsidy`（百亿补贴商品）；`regular` 时百亿补贴平台券全部不可用。 */
+  shopKind?: PriceShopKind;
+}
+
+export interface CouponSelectionResult {
+  basePrice: number;
+  shopKind: PriceShopKind;
+  /** 本单唯一生效的平台主券（互斥池择优结果）；没有可用券时为 null。 */
+  applied: AppliedCoupon | null;
+  /** 同属平台主券池、因互斥被自动排斥的券（已勾选且本来可用）。 */
+  conflicts: CouponConflict[];
+  /** 已勾选但本单不可用的券（未达门槛 / 普通店铺不可用）。 */
+  unavailable: CouponConflict[];
+  /** 全商品通用的百亿会员券 / 积分券里的最优一张（保底口径）。 */
+  universalCoupon: AppliedCoupon | null;
+  /** 通用券保底到手价（已计入可选的店铺立减 / 支付立减）。 */
+  universalPrice: number;
+  /** 指定商品可用的百亿消费券里的最优一张。 */
+  consumptionCoupon: AppliedCoupon | null;
+  /** 指定商品消费券到手价；没勾选可用消费券时为 null。 */
+  consumptionPrice: number | null;
+  /** 生效的商家侧店铺立减（元）。 */
+  shopDiscount: number;
+  /** 生效的收银台支付立减（元）。 */
+  paymentDiscount: number;
+  /** 最优平台主券 + 店铺立减 + 支付立减后的参考到手价。 */
+  bestPrice: number;
+  saving: number;
+  /** 平台主券池互斥说明。 */
+  exclusivityNote: string;
 }
 
 /**
@@ -213,6 +317,122 @@ function buildTopUpOption(basePrice: number): TopUpOption | null {
   };
 }
 
+function normalizeDiscount(value: number | undefined): number {
+  if (value == null || !Number.isFinite(value) || value <= 0) return 0;
+  return round2(value);
+}
+
+/** 平台主券 → 商家立减 → 支付立减，按顺序跨层叠加，且不把价格减成负数。 */
+function netPriceAfterLayers(
+  basePrice: number,
+  couponSaving: number,
+  shopDiscount: number,
+  paymentDiscount: number,
+): number {
+  const total = Math.min(basePrice, couponSaving + shopDiscount + paymentDiscount);
+  return round2(Math.max(0, basePrice - total));
+}
+
+/**
+ * 真实结算口径的叠券试算（纯函数）。
+ *
+ * - 所有百亿会员券 / 积分券 / 百亿消费券都同属 `platform_main` 主券池：
+ *   无论用户勾了几张、`stackable` 怎么标，**本单最多只生效 1 张**，按实际抵扣金额从高到低择优
+ *   （同额按券表顺序）。其余已勾选且本来可用的券进入 `conflicts`，并给出中文互斥说明。
+ * - 商家侧 `shopDiscount` 与收银台 `paymentDiscount` 属于不同层级，允许与那 1 张主券叠加。
+ * - `shopKind === 'regular'`（普通店铺）时，百亿补贴平台券全部不可用，记入 `unavailable`。
+ */
+export function evaluateCouponSelection(
+  basePrice: number,
+  selectedIds: readonly string[],
+  extras: CouponSelectionExtras = {},
+): CouponSelectionResult | null {
+  if (!Number.isFinite(basePrice) || basePrice <= 0) return null;
+  const shopKind = extras.shopKind ?? 'subsidy';
+  const shopDiscount = normalizeDiscount(extras.shopDiscount);
+  const paymentDiscount = normalizeDiscount(extras.paymentDiscount);
+  const selected = new Set(selectedIds);
+
+  const unavailable: CouponConflict[] = [];
+  const candidates: Array<{ rule: PlatformCouponRule; index: number; saving: number }> = [];
+  SUBSIDY_PLATFORM_COUPONS.forEach((rule, index) => {
+    if (!selected.has(rule.id)) return;
+    if (shopKind === 'regular') {
+      unavailable.push({
+        id: rule.id,
+        label: rule.label,
+        reason: '普通店铺不适用百亿补贴平台券',
+      });
+      return;
+    }
+    const saving = couponSaving(rule, basePrice);
+    if (saving <= 0) {
+      unavailable.push({
+        id: rule.id,
+        label: rule.label,
+        reason:
+          rule.threshold > 0
+            ? `未达到满 ${rule.threshold} 元门槛，本单不生效`
+            : '当前页面价下不产生抵扣',
+      });
+      return;
+    }
+    candidates.push({ rule, index, saving });
+  });
+
+  // 主券池内按省钱金额降序；同额按券表顺序（与 bestStackPrice 的平手规则一致）。
+  candidates.sort((a, b) => b.saving - a.saving || a.index - b.index);
+  const winner = candidates[0] ?? null;
+  const conflicts: CouponConflict[] = candidates.slice(1).map((entry) => ({
+    id: entry.rule.id,
+    label: entry.rule.label,
+    reason: `与「${winner?.rule.label ?? ''}」同属百亿平台主券池，不可叠加，已自动保留更省钱的一张`,
+  }));
+
+  const universal = candidates.find((entry) => entry.rule.availability === 'universal') ?? null;
+  const consumption = candidates.find((entry) => entry.rule.category === 'consumption') ?? null;
+
+  const toApplied = (entry: { rule: PlatformCouponRule; saving: number }): AppliedCoupon => ({
+    id: entry.rule.id,
+    label: entry.rule.label,
+    saving: entry.saving,
+    requiresTopUp: false,
+    requirement: entry.rule.requirement,
+  });
+
+  const applied = winner ? toApplied(winner) : null;
+  const bestPrice = netPriceAfterLayers(
+    basePrice,
+    winner?.saving ?? 0,
+    shopDiscount,
+    paymentDiscount,
+  );
+
+  return {
+    basePrice,
+    shopKind,
+    applied,
+    conflicts,
+    unavailable,
+    universalCoupon: universal ? toApplied(universal) : null,
+    universalPrice: netPriceAfterLayers(
+      basePrice,
+      universal?.saving ?? 0,
+      shopDiscount,
+      paymentDiscount,
+    ),
+    consumptionCoupon: consumption ? toApplied(consumption) : null,
+    consumptionPrice: consumption
+      ? netPriceAfterLayers(basePrice, consumption.saving, shopDiscount, paymentDiscount)
+      : null,
+    shopDiscount,
+    paymentDiscount,
+    bestPrice,
+    saving: round2(basePrice - bestPrice),
+    exclusivityNote: PLATFORM_MAIN_POOL_NOTE,
+  };
+}
+
 /**
  * 计算「叠加当前可用最高平台券」后的理论到手价。
  * - 百亿补贴：只在**当前页面价真正达到门槛的直用券**里取省钱最多的一张（平手取券表靠前的），
@@ -233,11 +453,19 @@ export function bestStackPrice(
       shopKind,
       directOptions: [],
       topUpOption: null,
+      universalCoupon: null,
+      exclusivityNote: PLATFORM_MAIN_POOL_NOTE,
       note: '普通店铺不适用百亿补贴平台券；页面价再叠店铺券/平台通用券以结算页为准。',
     };
   }
   const directOptions = directCouponOptions(basePrice);
   const best = directOptions[0] ?? null;
+  const bestRule = best ? SUBSIDY_PLATFORM_COUPONS.find((rule) => rule.id === best.id) : null;
+  const universalCoupon =
+    directOptions.find(
+      (option) =>
+        SUBSIDY_PLATFORM_COUPONS.find((rule) => rule.id === option.id)?.availability === 'universal',
+    ) ?? null;
   const saving = best?.saving ?? 0;
   const topUpOption = basePrice >= 150 && basePrice < 300 ? buildTopUpOption(basePrice) : null;
   return {
@@ -248,8 +476,14 @@ export function bestStackPrice(
     shopKind,
     directOptions,
     topUpOption,
+    universalCoupon,
+    exclusivityNote: PLATFORM_MAIN_POOL_NOTE,
     note: best
-      ? `按 ${best.label} 计算的参考到手价，条件：${best.requirement}；以结算页为准。`
+      ? `按 ${best.label} 计算的参考到手价，条件：${best.requirement}；${
+          bestRule?.availability === 'partial'
+            ? '该消费券仅部分指定商品可用，不支持时以通用券保底价为准；'
+            : ''
+        }${PLATFORM_MAIN_POOL_NOTE}；以结算页为准。`
       : '暂无可用平台券，按页面价展示。',
   };
 }

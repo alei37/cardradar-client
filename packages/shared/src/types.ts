@@ -235,6 +235,10 @@ export interface GameWithPrice extends Game {
   eshopSummary?: EshopPriceSummary;
   /** 社区历史好价摘要；没有当前报价时作为历史参考单独展示。 */
   communitySummary?: CommunityPriceSummary;
+  /** 多信号综合热门度（0–100，保留 1 位小数）；列表页默认推荐排序用。 */
+  hotScore?: number;
+  /** 综合热门度四维分解：社区 / 市场 / 口碑 / 时效。 */
+  hotBreakdown?: { community: number; market: number; quality: number; momentum: number };
 }
 
 export interface CommunityPriceSummary {

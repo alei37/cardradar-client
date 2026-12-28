@@ -469,7 +469,9 @@ test('desktop adapter completes offline login, wallet sync, safe claim, verifica
     assert.equal(fake.launches[0]?.profileDir, profileDir);
     assert.equal(fake.launches[0]?.executablePath, 'injected-browser');
     assert.equal(fs.existsSync(path.join(profileDir, 'profile.lock')), true);
-    assert.equal(fs.statSync(profileDir).mode & 0o777, 0o700);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(profileDir).mode & 0o777, 0o700);
+    }
 
     const browser = fake.getBrowser();
     const page = browser.page;

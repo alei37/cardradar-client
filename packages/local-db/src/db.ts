@@ -15,11 +15,13 @@ import {
   CARD_TYPE_PRIORITY,
   bestStackPrice,
   cardTypePriority,
+  computeHotScore,
   declaredCardTypeSet,
   declaredCardTypes,
   defaultCardTypeForPlatform,
   formatVariantLabel,
   normalizeRegion,
+  parseSalesCount,
   parseListingVariant,
   round2,
   type CardType,
@@ -1581,12 +1583,148 @@ export function getEshopHistory(db: DB, gameId: string): EshopHistory {
   return { lowest, hongKong };
 }
 
+/** 每款游戏的原始热度信号（由 listGamesWithPrice 一次聚合取回）。 */
+export interface HotnessSignals {
+  communityMentions: number;
+  tipCount: number;
+  offerCount: number;
+  hasSubsidyPrice: boolean;
+  maxSalesCount: number;
+}
+
+const EMPTY_HOTNESS_SIGNALS: HotnessSignals = {
+  communityMentions: 0,
+  tipCount: 0,
+  offerCount: 0,
+  hasSubsidyPrice: false,
+  maxSalesCount: 0,
+};
+
+/**
+ * 社区历史好价表名：新库可能已改名为 community_price_history，
+ * 老库（以及当前 schema）仍是 community_prices，两者都兼容。
+ */
+function resolveCommunityHistoryTable(db: DB): 'community_price_history' | 'community_prices' {
+  const rows = db
+    .prepare(
+      `SELECT name FROM sqlite_master
+       WHERE type IN ('table', 'view')
+         AND name IN ('community_price_history', 'community_prices')`,
+    )
+    .all() as { name: string }[];
+  return rows.some((row) => row.name === 'community_price_history')
+    ? 'community_price_history'
+    : 'community_prices';
+}
+
+/**
+ * 一次 SQL 聚合查出全部热度信号：
+ * - communityMentions：社区历史提及条数（community_price_history / community_prices）；
+ * - tipCount：站内玩家爆料条数；
+ * - offerCount / hasSubsidyPrice / maxSalesCount：按 goodsId 取最新有效报价后聚合。
+ *
+ * 若 price_observations 上存在 sales_text / sales_count（或 sales）列则一并读取并解析销量，
+ * 老库没有这些列时自动退化为 0，不需要额外迁移。
+ */
+export function getHotnessSignals(db: DB): Map<string, HotnessSignals> {
+  const communityTable = resolveCommunityHistoryTable(db);
+  const obsColumns = tableColumns(db, 'price_observations');
+  const salesTextExpr = obsColumns.has('sales_text') ? 'po.sales_text' : 'NULL';
+  const salesCountExpr = obsColumns.has('sales_count')
+    ? 'po.sales_count'
+    : obsColumns.has('sales')
+      ? 'po.sales'
+      : 'NULL';
+  const rows = db
+    .prepare(
+      `WITH latest AS (
+         SELECT po.id, po.game_id, po.goods_id, po.verified_subsidy, po.final_price,
+                ${salesTextExpr} AS sales_text,
+                ${salesCountExpr} AS sales_count
+         FROM price_observations po
+         WHERE po.final_price IS NOT NULL
+           AND po.id = (
+             SELECT po2.id
+             FROM price_observations po2
+             WHERE po2.goods_id = po.goods_id
+               AND po2.final_price IS NOT NULL
+             ORDER BY po2.verified_subsidy DESC, po2.observed_at DESC, po2.id DESC
+             LIMIT 1
+           )
+       ),
+       market AS (
+         SELECT game_id,
+                COUNT(*) AS offer_count,
+                MAX(verified_subsidy) AS has_subsidy,
+                MAX(sales_count) AS max_sales_count,
+                GROUP_CONCAT(DISTINCT sales_text) AS sales_texts
+         FROM latest
+         WHERE game_id IS NOT NULL
+         GROUP BY game_id
+       ),
+       mentions AS (
+         SELECT game_id, COUNT(*) AS c
+         FROM ${communityTable}
+         WHERE game_id IS NOT NULL
+         GROUP BY game_id
+       ),
+       tips AS (
+         SELECT game_id, COUNT(*) AS c
+         FROM community_tips
+         WHERE game_id IS NOT NULL
+         GROUP BY game_id
+       )
+       SELECT g.id AS game_id,
+              COALESCE(mn.c, 0) AS community_mentions,
+              COALESCE(tp.c, 0) AS tip_count,
+              COALESCE(mk.offer_count, 0) AS offer_count,
+              COALESCE(mk.has_subsidy, 0) AS has_subsidy,
+              COALESCE(mk.max_sales_count, 0) AS max_sales_count,
+              mk.sales_texts AS sales_texts
+       FROM games g
+       LEFT JOIN mentions mn ON mn.game_id = g.id
+       LEFT JOIN tips tp ON tp.game_id = g.id
+       LEFT JOIN market mk ON mk.game_id = g.id`,
+    )
+    .all() as Array<{
+    game_id: string;
+    community_mentions: number;
+    tip_count: number;
+    offer_count: number;
+    has_subsidy: number;
+    max_sales_count: number | null;
+    sales_texts: string | null;
+  }>;
+  const map = new Map<string, HotnessSignals>();
+  for (const row of rows) {
+    const numericSales = Number(row.max_sales_count ?? 0);
+    let maxSalesCount =
+      Number.isFinite(numericSales) && numericSales > 0 ? Math.round(numericSales) : 0;
+    if (row.sales_texts) {
+      for (const part of String(row.sales_texts).split(',')) {
+        maxSalesCount = Math.max(maxSalesCount, parseSalesCount(part));
+      }
+    }
+    map.set(String(row.game_id), {
+      communityMentions: Number(row.community_mentions) || 0,
+      tipCount: Number(row.tip_count) || 0,
+      offerCount: Number(row.offer_count) || 0,
+      hasSubsidyPrice: Number(row.has_subsidy) > 0,
+      maxSalesCount,
+    });
+  }
+  return map;
+}
+
 export function listGamesWithPrice(db: DB, filter?: VariantFilter): GameWithPrice[] {
   // 列表页原本要对全表跑 2 次 latestOffers（摘要 + 版本摘要），这里只跑一次后复用。
   const latest = latestOffers(db);
   const summaries = getPriceSummaries(db, filter, undefined, latest);
   const variantSummaries = getVariantPriceSummaries(db, undefined, latest);
   const communitySummaries = getCommunitySummaries(db);
+  // 社区 / 爆料 / 在售报价 / 百补 / 销量全部由一次聚合查询取回，绝不按游戏逐条查库。
+  const hotnessSignals = getHotnessSignals(db);
+  const nowMs = Date.now();
   return listGames(db).map((game) => {
     const allowed = declaredCardTypeSet(game);
     const variantPrices = variantSummaries.get(game.id);
@@ -1606,11 +1744,37 @@ export function listGamesWithPrice(db: DB, filter?: VariantFilter): GameWithPric
           return { ...rawPrice, cardTypes, hasKeyCard: cardTypes.includes('key_card') };
         })()
       : rawPrice;
+    const communitySummary = communitySummaries.get(game.id);
+    const signals = hotnessSignals.get(game.id) ?? EMPTY_HOTNESS_SIGNALS;
+    const currentPrice = rawPrice?.finalPrice ?? null;
+    const lowestReference = rawPrice?.lowestFinal ?? communitySummary?.lowest ?? null;
+    const nearHistoricalLow =
+      currentPrice != null &&
+      lowestReference != null &&
+      currentPrice > 0 &&
+      currentPrice <= lowestReference * 1.05;
+    const hotness = computeHotScore({
+      platform: game.platform,
+      releaseDate: game.releaseDate,
+      metacriticScore: game.metacritic?.score ?? null,
+      party: game.party,
+      popularity: game.popularity,
+      featured: game.featured,
+      communityMentions: signals.communityMentions,
+      tipCount: signals.tipCount,
+      offerCount: signals.offerCount,
+      hasSubsidyPrice: signals.hasSubsidyPrice,
+      maxSalesCount: signals.maxSalesCount,
+      nearHistoricalLow,
+      nowMs,
+    });
     return {
       ...game,
       price,
       variantPrices: Object.keys(filteredVariants).length > 0 ? filteredVariants : undefined,
-      communitySummary: communitySummaries.get(game.id),
+      communitySummary,
+      hotScore: hotness.score,
+      hotBreakdown: hotness.breakdown,
     };
   });
 }
