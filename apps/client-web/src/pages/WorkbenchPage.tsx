@@ -442,7 +442,9 @@ function formatClock(iso: string): string {
   return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
-function presetCoupon(kind: 'v3-300-50' | 'points-200-30' | 'subsidy-85' | 'checkin-5'): LocalCouponItem {
+function presetCoupon(
+  kind: 'v3-300-50' | 'points-200-30' | 'points-100-15' | 'subsidy-85' | 'subsidy-90' | 'checkin-5',
+): LocalCouponItem {
   const now = new Date();
   const validFrom = new Date(now.getTime() - 60_000).toISOString();
   const validTo = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -487,14 +489,42 @@ function presetCoupon(kind: 'v3-300-50' | 'points-200-30' | 'subsidy-85' | 'chec
       stackable: false,
     };
   }
+  if (kind === 'points-100-15') {
+    return {
+      ...base,
+      type: 'platform_subsidy',
+      title: '满100减15 积分券',
+      discountKind: 'fixed_amount',
+      amount: 15,
+      percent: null,
+      maxDiscount: null,
+      threshold: 100,
+      sourceEntry: 'brand_subsidy_activity',
+      stackable: false,
+    };
+  }
   if (kind === 'subsidy-85') {
     return {
       ...base,
       type: 'platform_subsidy',
-      title: '百亿补贴 85 折券（封顶50）',
+      title: '百亿消费券 8.5 折券（封顶50）',
       discountKind: 'percent',
       amount: null,
       percent: 15,
+      maxDiscount: 50,
+      threshold: 0,
+      sourceEntry: 'brand_subsidy_activity',
+      stackable: false,
+    };
+  }
+  if (kind === 'subsidy-90') {
+    return {
+      ...base,
+      type: 'platform_subsidy',
+      title: '百亿消费券 9 折券（封顶50）',
+      discountKind: 'percent',
+      amount: null,
+      percent: 10,
       maxDiscount: 50,
       threshold: 0,
       sourceEntry: 'brand_subsidy_activity',
@@ -3471,9 +3501,23 @@ export function WorkbenchPage() {
                   <button
                     type="button"
                     className="filter-pill"
+                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('points-100-15')])}
+                  >
+                    <Plus size={12} /> 满100-15
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-pill"
                     onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('subsidy-85')])}
                   >
-                    <Plus size={12} /> 85折券
+                    <Plus size={12} /> 8.5折券
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    onClick={() => void saveWalletItems([...(wallet?.items ?? []), presetCoupon('subsidy-90')])}
+                  >
+                    <Plus size={12} /> 9折券
                   </button>
                   <button
                     type="button"

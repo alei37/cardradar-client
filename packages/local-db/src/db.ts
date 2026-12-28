@@ -1081,17 +1081,28 @@ function sqlRound2(expr: string): string {
 
 /**
  * `bestStackPrice(price, 'subsidy')` 的 SQL 复刻（d.final_price 为每日最低价）。
- * 规则来源 packages/shared/src/coupons.ts 的 SUBSIDY_PLATFORM_COUPONS：
- * V3 满300减50、满200减30、满1000减100（门槛以下按页面价/门槛折算）与 85 折券（封顶 50）。
+ * 规则来源 packages/shared/src/coupons.ts 的 SUBSIDY_PLATFORM_COUPONS，
+ * 口径与 `couponSaving(rule, price)` 的默认值一致：全是「单买直用」券，
+ * 页面价没到门槛就是没到，不做凑单折算（`allowProrate` 只用于 topUpOption 参考值）。
+ *   - >= 999：V3 满999减99
+ *   - >= 300：V3 满300减50（满300减40、满200减30、8.5 折封顶 50 都不超过它）
+ *   - >= 200：MAX(满200减30, 8.5 折封顶 50)
+ *   - >= 100：MAX(满100减15, 8.5 折)
+ *   - >= 30 ：MAX(满30减5, 8.5 折)
+ *   - <  30 ：MAX(无门槛减5 最多抵页面价, 8.5 折)
+ * 每个候选优惠额都先按与 shared `round2` 逐分等价的 SQL 取整，再取最大值，
+ * 保证和 JS「先各自 round2 再比大小」完全一致（直接对未取整的原始值取 max 会差一分）。
  */
 const SQL_SUBSIDY_STACKED = `CASE
     WHEN d.final_price IS NULL OR d.final_price <= 0 THEN NULL
-    ELSE ${sqlRound2(`d.final_price - max(
-      CASE WHEN d.final_price < 300 THEN ${sqlRound2('(d.final_price / 300.0) * 50')} ELSE 50 END,
-      CASE WHEN d.final_price < 200 THEN ${sqlRound2('(d.final_price / 200.0) * 30')} ELSE 30 END,
-      CASE WHEN d.final_price < 1000 THEN ${sqlRound2('(d.final_price / 1000.0) * 100')} ELSE 100 END,
-      ${sqlRound2('min(d.final_price * 0.15, 50)')}
-    )`)}
+    ELSE ${sqlRound2(`d.final_price - CASE
+      WHEN d.final_price >= 999 THEN 99
+      WHEN d.final_price >= 300 THEN 50
+      WHEN d.final_price >= 200 THEN max(30, min(50, ${sqlRound2('d.final_price * 0.15')}))
+      WHEN d.final_price >= 100 THEN max(15, ${sqlRound2('d.final_price * 0.15')})
+      WHEN d.final_price >= 30 THEN max(5, ${sqlRound2('d.final_price * 0.15')})
+      ELSE max(${sqlRound2('min(5, d.final_price)')}, ${sqlRound2('d.final_price * 0.15')})
+    END`)}
   END`;
 
 /**
