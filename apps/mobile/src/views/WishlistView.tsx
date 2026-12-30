@@ -293,13 +293,15 @@ export function WishlistView({
         <span className={`tag ${hitCount > 0 ? 'tag-yellow' : 'tag-muted'}`}>{hitCount} 个命中</span>
       </div>
 
-      {rows.length === 0 ? (
-        <EmptyState
-          title="心愿单还是空的"
-          description="去「查价」页打开任意游戏详情，设定目标价后，后台检查命中会在这里记录。"
-        />
-      ) : (
-        <ul className="wish-list">
+      <div className="wishlist-layout">
+        <div className="wishlist-primary">
+          {rows.length === 0 ? (
+            <EmptyState
+              title="心愿单还是空的"
+              description="去「查价」页打开任意游戏详情，设定目标价后，后台检查命中会在这里记录。"
+            />
+          ) : (
+            <ul className="wish-list">
           {rows.map(({ item, game, quote, estimate, reference, hit }) => (
             <li key={item.slug} className={`wish-item ${hit ? 'is-hit' : ''}`}>
               <div className="wish-head">
@@ -394,9 +396,11 @@ export function WishlistView({
               )}
             </li>
           ))}
-        </ul>
-      )}
+            </ul>
+          )}
+        </div>
 
+        <div className="wishlist-secondary">
       <section className="panel">
         <div className="section-head">
           <h2>Android 后台定时盯价</h2>
@@ -601,6 +605,8 @@ export function WishlistView({
           </ul>
         )}
       </section>
+        </div>
+      </div>
     </section>
   );
 }

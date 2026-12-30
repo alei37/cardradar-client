@@ -467,13 +467,80 @@ test('安全护栏：券卡片文本解析（满减 / 折扣 / 无门槛 / 店�
   assert.equal(buildMaskedAccountLabel(''), 'pdd***xx');
 });
 
+test('安全护栏：拼多多多样券面（满300-50 / ¥50 满300可用 / 85折封顶 / 立减 / 红包）', () => {
+  const NOW_LOCAL = new Date('2026-12-29T08:00:00.000Z');
+  const cards = parseCouponCardsFromText(
+    ['满300-50 立即领取', '¥50 满300可用', '85折 封顶50', '立减10元', '红包5元'],
+    'coupon_center',
+    NOW_LOCAL,
+  );
+  assert.equal(cards.length, 5);
+
+  const dash = cards.find((item) => item.title.includes('满300-50'));
+  assert.equal(dash?.discountKind, 'fixed_amount');
+  assert.equal(dash?.threshold, 300);
+  assert.equal(dash?.amount, 50);
+
+  const amountFirst = cards.find((item) => item.title.includes('¥50'));
+  assert.equal(amountFirst?.discountKind, 'fixed_amount');
+  assert.equal(amountFirst?.threshold, 300);
+  assert.equal(amountFirst?.amount, 50);
+
+  const percent = cards.find((item) => item.title.includes('85折'));
+  assert.equal(percent?.discountKind, 'percent');
+  assert.equal(percent?.percent, 15);
+  assert.equal(percent?.maxDiscount, 50);
+  assert.equal(percent?.threshold, 0);
+
+  const direct = cards.find((item) => item.title.includes('立减'));
+  assert.equal(direct?.discountKind, 'fixed_amount');
+  assert.equal(direct?.amount, 10);
+  assert.equal(direct?.threshold, 0);
+
+  const redPacket = cards.find((item) => item.title.includes('红包'));
+  assert.equal(redPacket?.discountKind, 'fixed_amount');
+  assert.equal(redPacket?.amount, 5);
+  assert.equal(redPacket?.threshold, 0);
+});
+
+test('安全护栏：会员 / 年卡 / 季卡 / 连续包月 / 免密 / 先用后付全部属于付费禁区', () => {
+  const unsafe = [
+    '连续包月',
+    '先用后付 立即领取',
+    '省钱月卡',
+    '会员免费领',
+    '开通年卡',
+    '季卡专享券',
+    '免密支付立减',
+  ];
+  for (const text of unsafe) {
+    assert.equal(isUnsafeClaimButton(text), true, `${text} 应命中付费禁区`);
+    assert.equal(isSafeFreeClaimButton(text), false, `${text} 不应被当成免费领券`);
+  }
+});
+
+test('安全护栏：系统繁忙 / 系统开小差与访问频繁同属 unusual_traffic 停手', () => {
+  assert.equal(detectVerificationPage('', '系统繁忙，请稍后再试').needVerify, true);
+  assert.equal(detectVerificationPage('', '系统繁忙，请稍后再试').reason, 'unusual_traffic');
+  assert.equal(detectVerificationPage('', '系统开小差了').reason, 'unusual_traffic');
+
+  installFakePage(fakeDoc('系统繁忙，请稍后再试'));
+  assert.deepEqual(JSON.parse(String(runScript(buildVerifyCheckScript()))), {
+    needVerify: true,
+    reason: 'unusual_traffic',
+  });
+});
+
 // 页面脚本注入测试：在 Node 里用最小假 DOM 直接执行生成脚本。
 interface FakeElement {
   innerText: string;
   textContent: string;
+  tagName?: string;
   click?: () => void;
   getAttribute?: (name: string) => string | null;
   setAttribute?: (name: string, value: string) => void;
+  parentElement?: FakeElement;
+  children?: FakeElement[];
 }
 
 interface FakeDocument {
@@ -554,6 +621,64 @@ test('安全脚本：每次最多点 1 个明确免费券按钮，危险按钮�
   assert.equal(blocked.clicked, false);
   assert.equal(blocked.needVerify, true);
   assert.equal(clicks, 0);
+});
+
+test('安全脚本：div/span 叶子按钮可点，卡片禁区文案与 data-cardradar-tried 都能拦住', () => {
+  const clicked: string[] = [];
+  let marker = '';
+  const leaf: FakeElement = {
+    innerText: '立即领取',
+    textContent: '立即领取',
+    tagName: 'DIV',
+    getAttribute: () => marker,
+    setAttribute: (_name, value) => {
+      marker = value;
+    },
+    click: () => clicked.push('leaf'),
+  };
+
+  installFakePage(fakeDoc('', { cards: [leaf] }));
+  const first = JSON.parse(String(runScript(buildClaimOneFreeCouponScript()))) as {
+    clicked: boolean;
+    reason: string;
+  };
+  assert.equal(first.clicked, true, '没有 <button> 时也要能点 div/span 叶子节点');
+  assert.equal(clicked.length, 1);
+  assert.equal(marker, '1', '点击前必须打 data-cardradar-tried=1');
+
+  // 同一元素已打标记后，下一批扫描绝不能再点一次。
+  installFakePage(fakeDoc('', { cards: [leaf] }));
+  const repeated = JSON.parse(String(runScript(buildClaimOneFreeCouponScript()))) as {
+    clicked: boolean;
+    reason: string;
+  };
+  assert.equal(repeated.clicked, false);
+  assert.equal(repeated.reason, 'no_safe_button');
+  assert.equal(clicked.length, 1, '已点过的元素不得重复点击');
+
+  // 按钮自身文案合法，但父级券卡片带「省钱月卡」时同样不能点。
+  let unsafeClicks = 0;
+  const safeText: FakeElement = {
+    innerText: '立即领取',
+    textContent: '立即领取',
+    tagName: 'SPAN',
+    click: () => (unsafeClicks += 1),
+  };
+  const card: FakeElement = {
+    innerText: '省钱月卡 立即领取',
+    textContent: '省钱月卡 立即领取',
+    tagName: 'DIV',
+    children: [safeText],
+  };
+  safeText.parentElement = card;
+  installFakePage(fakeDoc('', { cards: [card, safeText] }));
+  const blocked = JSON.parse(String(runScript(buildClaimOneFreeCouponScript()))) as {
+    clicked: boolean;
+    reason: string;
+  };
+  assert.equal(blocked.clicked, false);
+  assert.equal(blocked.reason, 'no_safe_button');
+  assert.equal(unsafeClicks, 0, '卡片文案命中付费禁区时必须放弃点击');
 });
 
 test('安全脚本：只读扫描券卡片，只收集可见文案', () => {
@@ -1331,6 +1456,73 @@ test('原生契约：PddCouponActivity 的入口映射与百亿补贴 / 签到 U
   assert.match(activity, /URL_LOGIN = "https:\/\/mobile\.yangkeduo\.com\/login\.html"/);
   // 入口映射必须覆盖 "login"，否则会误落后到领券中心。
   assert.match(activity, /"personal_center" -> "login" to URL_LOGIN/);
+});
+
+test('原生契约：砸金蛋入口直达、4 入口巡航与 autoSweep 透传完全对齐', () => {
+  const activity = nativeSource('PddCouponActivity.kt');
+  assert.match(activity, /EXTRA_AUTO_SWEEP = "autoSweep"/);
+  assert.match(activity, /URL_EGG_SMASH = "https:\/\/mobile\.yangkeduo\.com\/egg_smash_page\.html"/);
+  assert.match(activity, /"egg_smash_page" -> "egg_smash_page" to URL_EGG_SMASH/);
+  assert.match(activity, /MAX_SWEEP_PER_PAGE = 12/);
+  assert.match(activity, /SWEEP_INTERVAL_MS = 1800L/);
+  assert.match(activity, /PAGE_RENDER_WAIT_MS = 1200L/);
+  assert.match(activity, /CRUISE_ENTRIES = listOf\([\s\S]*?"brand_subsidy_activity"[\s\S]*?"coupon_center"[\s\S]*?"checkin_page"[\s\S]*?"egg_smash_page"[\s\S]*?\)/);
+  assert.match(activity, /data-cardradar-tried/);
+  assert.match(activity, /cardradarCardText/);
+  assert.match(activity, /系统繁忙/);
+
+  const plugin = nativeSource('PddWebViewPlugin.kt');
+  assert.match(plugin, /call\.getBoolean\("autoSweep", false\) \?: false/);
+  assert.match(plugin, /putExtra\(PddCouponActivity\.EXTRA_AUTO_SWEEP, autoSweep\)/);
+
+  const bridge = readRepoFile('apps/mobile/src/bridge/native.ts');
+  assert.match(bridge, /export interface OpenCouponBrowserOptions \{[\s\S]*?autoSweep\?: boolean;[\s\S]*?\}/);
+  assert.match(bridge, /openCouponBrowser\(options\?: \{ entry\?: string; autoSweep\?: boolean \}\)/);
+  assert.match(bridge, /options\?\.autoSweep === true/);
+  assert.match(bridge, /payload\.autoSweep = true/);
+
+  const view = readRepoFile('apps/mobile/src/views/CouponsView.tsx');
+  assert.match(view, /handleEntry\('brand_subsidy_activity', \{ autoSweep: true \}\)/);
+  assert.match(view, /entry: 'egg_smash_page'/);
+  assert.match(view, /label: '砸金蛋红包'/);
+  assert.match(view, /openCouponBrowser\(entry, options\)/);
+});
+
+test('平板契约：Manifest 全尺寸可调整，CSS 有 720 / 1024 断点与侧边栏、双栏布局', () => {
+  const manifest = readRepoFile('apps/mobile/android/app/src/main/AndroidManifest.xml');
+  assert.match(manifest, /android:resizeableActivity="true"/);
+  assert.match(manifest, /<supports-screens[\s\S]*?android:xlargeScreens="true"/);
+  assert.match(manifest, /android:anyDensity="true"/);
+  assert.equal(/screenOrientation="portrait"/.test(manifest), false, '平板不能被锁死竖屏');
+
+  const css = readRepoFile('apps/mobile/src/styles/mobile.css');
+  assert.match(css, /@media \(min-width: 720px\)/);
+  assert.match(css, /@media \(min-width: 1024px\)/);
+  assert.match(css, /\.sidebar \{/);
+  assert.match(css, /grid-template-columns: repeat\(auto-fill, minmax\(310px, 1fr\)\)/);
+  assert.match(css, /\.coupons-layout[\s\S]*?grid-template-columns: minmax\(0, 1\.1fr\) minmax\(340px, 0\.9fr\)/);
+  assert.match(css, /align-items: center;[\s\S]*?max-height: 86vh/);
+  assert.equal(/linear-gradient|backdrop-filter|box-shadow: 0 0 40px/.test(css), false);
+
+  const app = readRepoFile('apps/mobile/src/App.tsx');
+  assert.match(app, /className="app-shell"/);
+  assert.match(app, /className="sidebar"/);
+
+  const couponsView = readRepoFile('apps/mobile/src/views/CouponsView.tsx');
+  assert.match(couponsView, /className="coupons-layout"/);
+  const wishlistView = readRepoFile('apps/mobile/src/views/WishlistView.tsx');
+  assert.match(wishlistView, /className="wishlist-layout"/);
+});
+
+test('原生契约：PddCouponActivity 平板横屏左右分栏与 onConfigurationChanged 重建外层', () => {
+  const activity = nativeSource('PddCouponActivity.kt');
+  assert.match(activity, /screenWidthDp >= TABLET_MIN_WIDTH_DP/);
+  assert.match(activity, /Configuration\.ORIENTATION_LANDSCAPE/);
+  assert.match(activity, /override fun onConfigurationChanged\(newConfig: Configuration\)/);
+  assert.match(activity, /buildWebColumn\(\)/);
+  assert.match(activity, /buildControlColumn\(\)/);
+  assert.match(activity, /LinearLayout\.LayoutParams\(dp\(300\), ViewGroup\.LayoutParams\.MATCH_PARENT\)/);
+  assert.match(activity, /dp\(500\)/);
 });
 
 test('原生契约：AndroidManifest 关闭备份并禁止明文流量', () => {

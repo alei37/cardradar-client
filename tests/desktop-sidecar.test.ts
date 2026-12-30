@@ -149,6 +149,10 @@ class MemoryPddAdapter implements PddCoreAdapter {
   needVerifyNextClaim = false;
   walletNeedVerify = false;
   failNextClaimWithCoupon = false;
+  /** 模拟「领完才在券包里出现」的签到 / 砸金蛋红包。 */
+  walletAfterClaim: UserCouponWallet | null = null;
+  /** 模拟领后回读券包时命中安全验证。 */
+  walletNeedVerifyAfterClaim = false;
   claimDelayMs = 5;
   maxConcurrentClaims = 0;
   logoutCalls = 0;
@@ -237,6 +241,15 @@ class MemoryPddAdapter implements PddCoreAdapter {
             finishedAt,
           },
         };
+      }
+      // 领取成功后才更新券包（签到 / 砸金蛋的真实面额只有领完才可见）。
+      if (this.walletAfterClaim) {
+        this.wallet = this.walletAfterClaim;
+        this.walletAfterClaim = null;
+      }
+      if (this.walletNeedVerifyAfterClaim) {
+        this.walletNeedVerify = true;
+        this.walletNeedVerifyAfterClaim = false;
       }
       return {
         ok: true,
@@ -2452,6 +2465,203 @@ test('unverified claim results never leak into wallet.json (P0-6)', async () => 
     const wallet = (await walletRes.json()) as UserCouponWallet;
     assert.equal(wallet.items.some((item) => item.id === 'fake-success'), false);
     assert.equal(fs.existsSync(path.join(dir, 'wallet.json')), false, '未确认成功时绝不写 wallet.json');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop claim/run accepts the four free entries and rejects the paid monthly_card entry (P1)', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-entries',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-entries',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  try {
+    const allFree = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        entries: ['brand_subsidy_activity', 'coupon_center', 'checkin_page', 'egg_smash_page'],
+      }),
+    });
+    assert.equal(allFree.status, 200);
+    const allFreeJson = (await allFree.json()) as { ok: boolean; summary: { stoppedBy: string } };
+    assert.equal(allFreeJson.ok, true);
+    assert.deepEqual(adapter.entryReads, [
+      'brand_subsidy_activity',
+      'coupon_center',
+      'checkin_page',
+      'egg_smash_page',
+    ]);
+
+    // 不传 entries 时默认就是这 4 个免费入口。
+    adapter.entryReads.length = 0;
+    const defaulted = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(defaulted.status, 200);
+    assert.deepEqual(adapter.entryReads, [
+      'brand_subsidy_activity',
+      'coupon_center',
+      'checkin_page',
+      'egg_smash_page',
+    ]);
+
+    // 付费月卡入口绝不在白名单里：直接 400，且不会去读任何页面。
+    adapter.entryReads.length = 0;
+    const paid = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['monthly_card'] }),
+    });
+    assert.equal(paid.status, 400);
+    const paidJson = (await paid.json()) as { error: string };
+    assert.equal(paidJson.error, 'INVALID_CLAIM_ENTRIES');
+    assert.deepEqual(adapter.entryReads, [], '付费入口绝不能触达适配器');
+
+    // 超过 4 个入口同样拒绝。
+    const tooMany = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        entries: ['coupon_center', 'coupon_center', 'coupon_center', 'coupon_center', 'coupon_center'],
+      }),
+    });
+    assert.equal(tooMany.status, 400);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop claim/run 领后自动回读券包，把签到 / 砸金蛋红包合并进 wallet.json (P1)', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  adapter.entryCoupons.coupon_center = [memoryCoupon('claim-sync-1', 10, { status: 'pending_claim' })];
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-wallet-merge',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-wallet-merge',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  try {
+    // 领券前券包是空的；点击后才出现真实面额（签到 / 砸金蛋红包）。
+    adapter.wallet = memoryWallet('pdd***88', []);
+    adapter.walletAfterClaim = memoryWallet('pdd***88', [
+      memoryCoupon('claim-sync-1', 10, { status: 'available', claimedAt: new Date().toISOString() }),
+      memoryCoupon('egg-red-packet', 3, {
+        type: 'egg_smash',
+        sourceEntry: 'egg_smash_page',
+        title: '砸金蛋红包 3 元',
+        status: 'available',
+        claimedAt: new Date().toISOString(),
+      }),
+    ]);
+
+    const runRes = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(runRes.status, 200);
+    const runJson = (await runRes.json()) as {
+      ok: boolean;
+      halted: boolean;
+      summary: { claimed: number };
+      wallet: UserCouponWallet | null;
+    };
+    assert.equal(runJson.ok, true);
+    assert.equal(runJson.halted, false);
+    assert.equal(runJson.summary.claimed, 1);
+
+    const ids = runJson.wallet?.items.map((item) => item.id) ?? [];
+    assert.ok(ids.includes('claim-sync-1'), '已领券必须留在券包里');
+    assert.ok(ids.includes('egg-red-packet'), '领后同步出的红包必须合并进券包');
+    assert.equal(
+      runJson.wallet?.items.find((item) => item.id === 'egg-red-packet')?.type,
+      'egg_smash',
+    );
+
+    // wallet.json 也必须落盘最新的红包，而不是只留在响应里。
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'wallet.json'), 'utf8')) as UserCouponWallet;
+    assert.ok(onDisk.items.some((item) => item.id === 'claim-sync-1'));
+    assert.ok(onDisk.items.some((item) => item.id === 'egg-red-packet'));
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop claim/run 领后回读券包命中 NEED_VERIFY 时熔断，且不丢已领结果 (P1)', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  adapter.entryCoupons.coupon_center = [memoryCoupon('claim-sync-2', 20, { status: 'pending_claim' })];
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-wallet-verify',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-wallet-verify',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  try {
+    adapter.walletNeedVerifyAfterClaim = true;
+    const runRes = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(runRes.status, 200);
+    const runJson = (await runRes.json()) as {
+      ok: boolean;
+      halted: boolean;
+      summary: { claimed: number };
+      error?: { code: string };
+    };
+    assert.equal(runJson.ok, true);
+    assert.equal(runJson.halted, true, '回读命中验证必须立刻熔断');
+    assert.equal(runJson.summary.claimed, 1);
+    assert.equal(runJson.error?.code, 'NEED_VERIFY');
+
+    // 已确认领取的结果必须先落盘：回读失败不覆盖已领结果。
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'wallet.json'), 'utf8')) as UserCouponWallet;
+    assert.ok(onDisk.items.some((item) => item.id === 'claim-sync-2'));
+
+    // 熔断后再次领券直接拒绝，不再驱动任何页面。
+    const blocked = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(blocked.status, 200);
+    const blockedJson = (await blocked.json()) as { ok: boolean; halted: boolean };
+    assert.equal(blockedJson.ok, false);
+    assert.equal(blockedJson.halted, true);
   } finally {
     await runtime.close();
     fs.rmSync(dir, { recursive: true, force: true });

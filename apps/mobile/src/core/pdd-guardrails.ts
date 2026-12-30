@@ -30,19 +30,29 @@ import type {
  * 付费订阅的入口——即使文案里带着「领取」也一律不点。
  */
 export const UNSAFE_CLAIM_PATTERN =
-  /支付|付款|下单|购买|结算|开通|续费|自动扣费|试用|体验卡|省钱月卡|月卡|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|绑定银行卡|实付|加购|加入购物车|购物车/i;
+  /支付|付款|下单|购买|结算|开通|续费|自动扣费|试用|体验卡|省钱月卡|月卡|会员|年卡|季卡|连续包月|免密|先用后付|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|绑定银行卡|实付|加购|加入购物车|购物车/i;
 
 /** 明确的免费领券按钮文案。 */
 export const SAFE_FREE_CLAIM_PHRASES: readonly string[] = [
   '立即领取',
   '免费领取',
+  '免费领',
   '点击领取',
   '一键领取',
+  '一键领券',
   '领取优惠券',
   '领券',
   '立即领券',
+  '领消费券',
+  '立即抢券',
+  '抢券',
   '去领取',
   '领补贴券',
+  '立即签到',
+  '每日签到',
+  '签到领红包',
+  '领取红包',
+  '砸金蛋',
   '领取',
 ];
 
@@ -51,7 +61,7 @@ export const NON_CLAIMABLE_STATUS_PATTERN =
   /已领取|已使用|已核销|已过期|已失效|已抢光|去使用|立即使用|可使用|待领取|未领取/;
 
 /** 点击后出现的失败提示：命中即判定本次领券失败。 */
-export const CLAIM_FAILURE_PATTERN = /活动太火爆|已抢光|已领完|请稍后再试|暂不可领/;
+export const CLAIM_FAILURE_PATTERN = /活动太火爆|已抢光|已领完|请稍后再试|暂不可领|系统繁忙|系统开小差/;
 
 /** 点击后出现的成功状态文案。 */
 export const CLAIM_SUCCESS_PATTERN = /已领取|去使用|领取成功|已发放/;
@@ -67,7 +77,7 @@ export const VERIFY_URL_RULES: ReadonlyArray<{ pattern: RegExp; reason: MobileVe
 /** 验证页文本指纹（第二层）。 */
 export const VERIFY_TEXT_RULES: ReadonlyArray<{ pattern: RegExp; reason: MobileVerifyReason }> = [
   { pattern: /滑块验证|拖动滑块|请拖动滑块|滑块/, reason: 'slider' },
-  { pattern: /操作频繁|访问频繁|请求过于频繁/, reason: 'unusual_traffic' },
+  { pattern: /系统繁忙|系统开小差|操作频繁|访问频繁|请求过于频繁/, reason: 'unusual_traffic' },
   { pattern: /安全验证|风险验证|风险校验|账号存在风险/, reason: 'risk_control' },
 ];
 
@@ -214,6 +224,26 @@ function parseDiscount(text: string): ParsedDiscount | null {
       return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold };
     }
   }
+  // 拼多多常见写法：满300-50。
+  const dash = text.match(/满\s*(\d+(?:\.\d+)?)\s*元?\s*[-—–]\s*(\d+(?:\.\d+)?)/);
+  if (dash) {
+    const threshold = toFiniteNumber(dash[1]);
+    const amount = toFiniteNumber(dash[2]);
+    if (threshold !== null && amount !== null) {
+      return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold };
+    }
+  }
+  // 拼多多常见写法：¥50 满300可用（面额在前、门槛在后）。
+  const amountFirst = text.match(
+    /[¥￥]\s*(\d+(?:\.\d+)?)\s*元?\s*(?:券)?\s*[，,、\s]*满\s*(\d+(?:\.\d+)?)\s*元?\s*(?:可用|使用|减)?/,
+  );
+  if (amountFirst) {
+    const amount = toFiniteNumber(amountFirst[1]);
+    const threshold = toFiniteNumber(amountFirst[2]);
+    if (threshold !== null && amount !== null) {
+      return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold };
+    }
+  }
   const noThreshold = text.match(/(?:无门槛|无使用门槛|不限金额|任意金额)\s*(?:立减|减)?\s*(\d+(?:\.\d+)?)/);
   if (noThreshold) {
     const amount = toFiniteNumber(noThreshold[1]);
@@ -221,16 +251,28 @@ function parseDiscount(text: string): ParsedDiscount | null {
       return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold: 0 };
     }
   }
-  const percentMatch = text.match(/(\d+(?:\.\d+)?)\s*折(?:\s*(?:最高|最多)?减\s*(\d+(?:\.\d+)?))?/);
+  // 立减10元 / 红包5元：无门槛的固定金额券。
+  const directReduction = text.match(/(?:立减|红包)\s*(\d+(?:\.\d+)?)\s*元?/);
+  if (directReduction) {
+    const amount = toFiniteNumber(directReduction[1]);
+    if (amount !== null) {
+      return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold: 0 };
+    }
+  }
+  const percentMatch = text.match(/(\d+(?:\.\d+)?)\s*折/);
   if (percentMatch) {
     const rate = toFiniteNumber(percentMatch[1]);
-    if (rate !== null && rate > 0 && rate < 10) {
+    // 拼多多同时会写「8.5折」和「85折」：后者等价于 8.5 折。
+    const normalizedRate = rate !== null && rate >= 10 && rate < 100 ? rate / 10 : rate;
+    if (normalizedRate !== null && normalizedRate > 0 && normalizedRate < 10) {
       const thresholdMatch = text.match(/满\s*(\d+(?:\.\d+)?)/);
+      // 封顶 / 最高减 / 最多减 三种写法都要识别。
+      const capMatch = text.match(/(?:封顶|最高|最多)\s*(?:减|省|抵扣|立减)?\s*(\d+(?:\.\d+)?)/);
       return {
         kind: 'percent',
         amount: null,
-        percent: Math.round((10 - rate) * 10 * 100) / 100,
-        maxDiscount: toFiniteNumber(percentMatch[2]),
+        percent: Math.round((10 - normalizedRate) * 10 * 100) / 100,
+        maxDiscount: toFiniteNumber(capMatch?.[1]),
         threshold: toFiniteNumber(thresholdMatch?.[1]) ?? 0,
       };
     }
@@ -518,9 +560,12 @@ export function buildScanCouponsScript(): string {
  *
  * 执行顺序：
  * 1. 先做安全验证检测，命中即刻返回 `{ needVerify: true, clicked: false }`；
- * 2. 只扫描按钮类元素，命中支付 / 下单 / 月卡 / 积分兑换 / 购物车等红线文案一律跳过；
- * 3. 点击前再次复读按钮的**实时**文案，混合着已领取状态或禁区词的按钮不点；
- * 4. 每次调用最多点击 1 个按钮，点击后再检测一次验证页，命中则如实返回。
+ * 2. 同时扫描按钮类元素与可见叶子 div / span（拼多多 H5 大量用 div/span 伪装按钮），
+ *    命中支付 / 下单 / 月卡 / 积分兑换 / 购物车等红线文案一律跳过；
+ * 3. 按钮文案与父级券卡片文案**双重**执行禁区校验，卡片里带付费字样也不点；
+ * 4. 点击前再次复读按钮的**实时**文案，点击后给元素打上 `data-cardradar-tried`
+ *    临时标记，避免后续批次重复点击同一个按钮；
+ * 5. 每次调用最多点击 1 个按钮，点击后再检测一次验证页，命中则如实返回。
  *
  * 返回 JSON 字符串：`{ clicked, needVerify, reason, buttonText }`。
  */
@@ -553,36 +598,84 @@ export function buildClaimOneFreeCouponScript(): string {
     }
     return false;
   }
-  var nodes = doc.querySelectorAll(
-    'button, [role="button"], a, [class*="btn"], [class*="button"], [class*="coupon"] [class*="btn"]',
-  );
-  var limit = Math.min(nodes ? nodes.length : 0, 120);
-  for (var index = 0; index < limit; index += 1) {
-    var node = nodes[index];
-    if (!node) continue;
+  function cardradarIsLeaf(node) {
+    if (!node) return false;
+    var tag = '';
+    try { tag = (node.tagName || '').toUpperCase(); } catch (error) { tag = ''; }
+    if (tag !== 'DIV' && tag !== 'SPAN') return true;
+    try {
+      if (node.children && node.children.length > 0) return false;
+    } catch (error) { return false; }
+    return true;
+  }
+  function cardradarCardText(node) {
+    var pieces = [];
+    var current = node;
+    for (var depth = 0; depth < 3 && current; depth += 1) {
+      var value = cardradarVisibleText(current).replace(/\\s+/g, ' ').trim();
+      if (value && value.length <= 200) pieces.push(value);
+      current = current.parentElement;
+    }
+    return pieces.join(' ');
+  }
+  function cardradarTried(node) {
+    try {
+      return Boolean(node.getAttribute && node.getAttribute('data-cardradar-tried') === '1');
+    } catch (error) { return false; }
+  }
+  function cardradarMarkTried(node) {
+    try {
+      if (typeof node.setAttribute === 'function') node.setAttribute('data-cardradar-tried', '1');
+    } catch (error) { /* 只读 DOM 上打标记失败不影响本次点击 */ }
+  }
+  // 返回 null 表示继续找下一个；返回对象表示本次调用到此结束。
+  function cardradarTryClick(node) {
+    if (!node || cardradarTried(node)) return null;
+    if (!cardradarIsLeaf(node)) return null;
     var text = cardradarVisibleText(node).replace(/\\s+/g, ' ').trim();
-    if (!text) continue;
-    if (!isSafeFreeClaimButton(text)) continue;
+    if (!text) return null;
+    if (!isSafeFreeClaimButton(text)) return null;
+    var cardText = cardradarCardText(node);
+    // 双重校验：按钮文案与卡片文案任一命中付费 / 下单 / 会员等禁区都不点。
+    if (isUnsafeClaimButton(cardText)) return null;
     // 点击前实时复核：先复核验证状态，再复核按钮文案，任一变化都不点。
     var liveDetect = cardradarDetectVerify();
     if (liveDetect.needVerify) {
-      return JSON.stringify({ clicked: false, needVerify: true, reason: liveDetect.reason || 'unknown', buttonText: text });
+      return { clicked: false, needVerify: true, reason: liveDetect.reason || 'unknown', buttonText: text };
     }
     var liveText = cardradarVisibleText(node).replace(/\\s+/g, ' ').trim();
     if (liveText !== text || !isSafeFreeClaimButton(liveText)) {
-      return JSON.stringify({ clicked: false, needVerify: false, reason: 'text_changed', buttonText: text });
+      return { clicked: false, needVerify: false, reason: 'text_changed', buttonText: text };
+    }
+    if (isUnsafeClaimButton(cardradarCardText(node))) {
+      return { clicked: false, needVerify: false, reason: 'unsafe_card', buttonText: text };
     }
     if (typeof node.click !== 'function') {
-      return JSON.stringify({ clicked: false, needVerify: false, reason: 'not_clickable', buttonText: text });
+      return { clicked: false, needVerify: false, reason: 'not_clickable', buttonText: text };
     }
+    // 点击前打标记：即使点击后页面卡住，也不会在同一页面反复点同一个按钮。
+    cardradarMarkTried(node);
     node.click();
     var afterDetect = cardradarDetectVerify();
-    return JSON.stringify({
+    return {
       clicked: true,
       needVerify: Boolean(afterDetect.needVerify),
       reason: afterDetect.needVerify ? afterDetect.reason || 'unknown' : 'clicked',
       buttonText: text,
-    });
+    };
+  }
+  // 第一轮：按钮与券卡片内的 div/span；第二轮：全页可见叶子 div/span 兜底。
+  var selectors = [
+    'button, [role="button"], a, [class*="btn"], [class*="button"], [class*="coupon"] div, [class*="coupon"] span, [class*="Coupon"] div, [class*="Coupon"] span, [class*="card"] div, [class*="card"] span',
+    'div, span',
+  ];
+  for (var pass = 0; pass < selectors.length; pass += 1) {
+    var nodes = doc.querySelectorAll(selectors[pass]);
+    var limit = Math.min(nodes ? nodes.length : 0, pass === 0 ? 240 : 600);
+    for (var index = 0; index < limit; index += 1) {
+      var result = cardradarTryClick(nodes[index]);
+      if (result) return JSON.stringify(result);
+    }
   }
   return JSON.stringify({ clicked: false, needVerify: false, reason: 'no_safe_button', buttonText: '' });
 })()`;

@@ -10,12 +10,14 @@ import {
   BadgeCheck,
   CheckCircle2,
   ChevronRight,
+  Egg,
   LogOut,
   Plus,
   ShieldCheck,
   Smartphone,
   Ticket,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import {
   getPddSessionState,
@@ -73,6 +75,12 @@ const ENTRY_LIST: readonly EntryDefinition[] = [
     label: '每日签到',
     hint: '签到领红包，不碰付费月卡',
     Icon: CheckCircle2,
+  },
+  {
+    entry: 'egg_smash_page',
+    label: '砸金蛋红包',
+    hint: '只砸免费金蛋，遇付费弹窗即停',
+    Icon: Egg,
   },
   {
     entry: 'personal_center',
@@ -289,6 +297,7 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
   const [session, setSession] = useState<NativePddSession | null>(null);
   const [logs, setLogs] = useState<MobileClaimLog[]>([]);
   const [busyEntry, setBusyEntry] = useState<MobileClaimEntry | null>(null);
+  const [cruiseBusy, setCruiseBusy] = useState(false);
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [draft, setDraft] = useState<CouponDraft>(emptyDraft);
@@ -329,13 +338,17 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
     return next;
   }
 
-  async function handleEntry(entry: MobileClaimEntry) {
+  async function handleEntry(
+    entry: MobileClaimEntry,
+    options?: { autoSweep?: boolean },
+  ) {
     setBusyEntry(entry);
+    setCruiseBusy(options?.autoSweep === true);
     setVerifyNotice(null);
     const logs: MobileClaimLog[] = [];
     let verifyMessage = '';
     try {
-      const result = await openCouponBrowser(entry);
+      const result = await openCouponBrowser(entry, options);
       if (!result.opened) {
         logs.push(buildLog(entry, 'failed', result.message || '内置浏览器没有打开'));
       } else {
@@ -417,6 +430,7 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
       );
     } finally {
       setBusyEntry(null);
+      setCruiseBusy(false);
     }
 
     for (const log of logs) await appendClaimLog(log);
@@ -538,7 +552,9 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
 
   return (
     <section className="view" aria-label="领券">
-      <div className="assistant-card">
+      <div className="coupons-layout">
+        <div className="coupons-primary">
+          <div className="assistant-card">
         <div className="assistant-head">
           <div>
             <p className="eyebrow">内置领券助手</p>
@@ -582,40 +598,54 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
           <li>登录态留本机</li>
         </ul>
 
-      </div>
+          </div>
 
-      <section className="panel">
-        <div className="section-head">
-          <h2>领券入口</h2>
-          <span>单次单点</span>
-        </div>
-        <div className="entry-list">
-          {ENTRY_LIST.map(({ entry, label, hint, Icon }) => (
+          <section className="panel">
+            <div className="section-head">
+              <h2>领券入口</h2>
+              <span>单次单点 · 5 个入口</span>
+            </div>
             <button
-              key={entry}
               type="button"
-              className="entry-button"
+              className="button button-primary button-block cruise-button"
               disabled={busyEntry !== null}
-              onClick={() => void handleEntry(entry)}
+              onClick={() => void handleEntry('brand_subsidy_activity', { autoSweep: true })}
             >
-              <span className="entry-icon">
-                <Icon size={20} strokeWidth={2} aria-hidden="true" />
-              </span>
-              <span className="entry-text">
-                <strong>{label}</strong>
-                <span>{hint}</span>
-              </span>
-              <span className="entry-tail">
-                {busyEntry === entry ? '打开中…' : <ChevronRight size={18} aria-hidden="true" />}
-              </span>
+              <Zap size={17} aria-hidden="true" />
+              {cruiseBusy ? '正在依次巡航 4 个入口…' : '一键巡航领全部免费券'}
             </button>
-          ))}
+            <p className="fine-print">
+              依次打开百亿补贴 → 领券中心 → 每日签到 → 砸金蛋，逐页领取通过护栏校验的免费券；未登录或遇到安全验证会立即停手。
+            </p>
+            <div className="entry-list">
+              {ENTRY_LIST.map(({ entry, label, hint, Icon }) => (
+                <button
+                  key={entry}
+                  type="button"
+                  className="entry-button"
+                  disabled={busyEntry !== null}
+                  onClick={() => void handleEntry(entry)}
+                >
+                  <span className="entry-icon">
+                    <Icon size={20} strokeWidth={2} aria-hidden="true" />
+                  </span>
+                  <span className="entry-text">
+                    <strong>{label}</strong>
+                    <span>{hint}</span>
+                  </span>
+                  <span className="entry-tail">
+                    {busyEntry === entry ? '打开中…' : <ChevronRight size={18} aria-hidden="true" />}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <p className="fine-print">
+              只点击「立即领取 / 免费领取」这类明确免费按钮；支付、下单、月卡、会员、积分兑换与购物车一律不点。每页最多 12 次，遇验证即停。
+            </p>
+          </section>
         </div>
-        <p className="fine-print">
-          只点击「立即领取 / 免费领取」这类明确免费按钮；支付、下单、月卡、积分兑换与购物车一律不点。每次最多领取 1 张。
-        </p>
-      </section>
 
+        <div className="coupons-secondary">
       <section className="panel">
         <div className="section-head">
           <h2>本机可用券包</h2>
@@ -694,6 +724,8 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
           </ul>
         )}
       </section>
+        </div>
+      </div>
 
       <Sheet
         open={addOpen}

@@ -87,17 +87,23 @@ class PddWebViewPlugin : Plugin() {
     /**
      * 打开内置领券浏览器。
      *
-     * JS 传入 `{ entry }`，原生返回与 `native.ts` 完全对齐的字段：
+     * JS 传入 `{ entry, autoSweep }`，原生返回与 `native.ts` 完全对齐的字段：
      * `opened` / `message`（契约必需），外加 `ok`、`loggedIn`、`accountLabel`、
      * `needVerify`、`verifyReason`、`rawCouponCards`、`claimResults` 便于 UI 展示。
+     *
+     * `autoSweep = true` 时透传 [PddCouponActivity.EXTRA_AUTO_SWEEP]，
+     * 页面加载就绪后自动启动 4 入口安全巡航；它不是「全自动领券」开关，
+     * 每一步仍然走同一套免费券校验与遇验证即停逻辑。
      */
     @PluginMethod
     fun openCouponBrowser(call: PluginCall) {
         val activity = activity ?: return call.reject("当前没有可用的 Activity，无法打开领券浏览器")
         val entry = call.getString("entry") ?: ""
+        val autoSweep = call.getBoolean("autoSweep", false) ?: false
         try {
             val intent = Intent(activity, PddCouponActivity::class.java)
             intent.putExtra(PddCouponActivity.EXTRA_ENTRY, entry)
+            intent.putExtra(PddCouponActivity.EXTRA_AUTO_SWEEP, autoSweep)
             startActivityForResult(call, intent, "openCouponBrowserResult")
         } catch (error: Exception) {
             call.reject("打开领券浏览器失败：${error.message}", error)

@@ -85,9 +85,9 @@ const LOGIN_COOKIE_NAMES = new Set(['PDDAccessToken', 'pdd_user_id', 'pdd_user_u
  * 会把用户拖进付费订阅的入口——即使文案里带着「领取」也一律不点。
  */
 const UNSAFE_CLAIM_PATTERN =
-  /支付|付款|下单|购买|结算|开通|续费|自动扣费|试用|体验卡|省钱月卡|月卡|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|绑定银行卡|实付|加购|加入购物车|购物车/i;
+  /支付|付款|下单|购买|结算|开通|续费|自动扣费|试用|体验卡|省钱月卡|月卡|会员|年卡|季卡|连续包月|免密|先用后付|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|绑定银行卡|实付|加购|加入购物车|购物车/i;
 
-/** 明确的免费领券按钮文案。 */
+/** 明确的免费领券 / 免费互动按钮文案（签到、砸金蛋等零支付入口）。 */
 const SAFE_FREE_CLAIM_PHRASES = [
   '立即领取',
   '免费领取',
@@ -99,19 +99,32 @@ const SAFE_FREE_CLAIM_PHRASES = [
   '去领取',
   '领补贴券',
   '领取',
+  '免费领',
+  '一键领券',
+  '领消费券',
+  '立即抢券',
+  '抢券',
+  '立即签到',
+  '每日签到',
+  '签到领红包',
+  '领取红包',
+  '砸金蛋',
 ] as const;
 
 /** 已领取 / 已使用等状态文案，不能被当成可点击的免费领券按钮。 */
 const NON_CLAIMABLE_STATUS_PATTERN = /已领取|已使用|已核销|已过期|已失效|已抢光|去使用|立即使用|可使用|待领取|未领取/;
 
 /** 点击后出现的失败提示：命中即判定本次领券失败，绝不写入券包。 */
-const CLAIM_FAILURE_PATTERN = /活动太火爆|已抢光|已领完|请稍后再试|暂不可领/;
+const CLAIM_FAILURE_PATTERN = /活动太火爆|已抢光|已领完|请稍后再试|暂不可领|系统繁忙|网络繁忙|操作过于频繁/;
 
 /** 点击后目标按钮 / 券卡片上的成功状态文案。 */
 const CLAIM_SUCCESS_PATTERN = /已领取|去使用|领取成功|已发放/;
 
 /** 页面级成功 toast（比「去使用」更窄，避免被页面上其它已领券卡片误命中）。 */
 const CLAIM_SUCCESS_TOAST_PATTERN = /领取成功|已发放|已放入券包|已存入/;
+
+/** 无面额免费互动入口（签到 / 砸金蛋）点击后的成功文案。 */
+const INTERACTION_SUCCESS_PATTERN = /签到成功|已签到|今日已签到|砸蛋成功|砸金蛋成功|已砸开|领取成功|已领取/;
 
 /**
  * 二维码元素选择器（按命中概率排序）。
@@ -156,6 +169,9 @@ const LOGIN_REQUIRED_PATTERN = /请先登录|立即登录|登录后(?:查看|领
 const COUPON_PAGE_HINT_PATTERN = /优惠券|满\s*\d+\s*减|折扣券|暂无优惠券|领券/;
 
 const VERIFY_STOP_MESSAGE = '检测到拼多多安全验证，已停止自动操作，请在浏览器中手动完成验证';
+
+/** 现网领券页是纯前端渲染：`goto` 后给一次温和的渲染等待，再轻滚触发懒加载。 */
+const SPA_RENDER_WAIT_MS = 800;
 
 /** 默认启动参数：无头、零弹窗、最小化后台网络与同步。 */
 const DESKTOP_CHROMIUM_ARGS: readonly string[] = [
@@ -383,7 +399,8 @@ const VERIFY_TEXT_RULES: ReadonlyArray<{ pattern: RegExp; reason: VerifyReason }
     pattern: /(?<!发送|获取|重发|短信|语音|手机)验证码(?!登录)|请完成验证|请输入(?:图形|图片)?验证码/,
     reason: 'captcha',
   },
-  { pattern: /操作频繁|访问频繁|请求过于频繁/, reason: 'unusual_traffic' },
+  // 系统繁忙 / 操作过于频繁属于拼多多风控的前置信号：命中即停手，绝不继续点击。
+  { pattern: /系统繁忙|操作频繁|操作过于频繁|访问频繁|请求过于频繁/, reason: 'unusual_traffic' },
   { pattern: /安全验证|风险验证|风险校验|账号存在风险/, reason: 'risk_control' },
 ];
 
@@ -446,8 +463,20 @@ function toFiniteNumber(value: string | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/**
+ * 解析券面折扣。
+ *
+ * 覆盖拼多多现网常见写法：
+ * - 门槛在前：`满300减50`、`满300-50`、`满300元-50元`、`满300可用减50`；
+ * - 金额在前：`¥50 满300可用`、`50元 满300元使用`、`减50 满300可用`；
+ * - 百分比：`8.5折 最高减50`、`85折`、`95折`、`85折 封顶50元`；
+ * - 无门槛：`无门槛减5`、`立减10元`、`红包5元`。
+ *
+ * 付费 / 会员文案由调用方（`parseCouponCardsFromText`）先做红线过滤。
+ */
 function parseDiscount(text: string): ParsedDiscount | null {
-  const full = text.match(/满\s*(\d+(?:\.\d+)?)\s*元?\s*(?:可用)?\s*减\s*(\d+(?:\.\d+)?)/);
+  // 1) 门槛在前：满X减Y / 满X立减Y / 满X可用减Y。
+  const full = text.match(/满\s*(\d+(?:\.\d+)?)\s*元?\s*(?:可用)?\s*(?:立减|减)\s*(\d+(?:\.\d+)?)/);
   if (full) {
     const threshold = toFiniteNumber(full[1]);
     const amount = toFiniteNumber(full[2]);
@@ -455,6 +484,28 @@ function parseDiscount(text: string): ParsedDiscount | null {
       return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold };
     }
   }
+  // 2) 门槛在前但用短横线连字符：满300-50 / 满300元-50元。
+  const dashed = text.match(/满\s*(\d+(?:\.\d+)?)\s*元?\s*[-—~至]\s*(\d+(?:\.\d+)?)\s*元?/);
+  if (dashed) {
+    const threshold = toFiniteNumber(dashed[1]);
+    const amount = toFiniteNumber(dashed[2]);
+    if (threshold !== null && amount !== null) {
+      return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold };
+    }
+  }
+  // 3) 金额在前、门槛在后：¥50 满300可用 / 50元 满300元使用 / 减50 满300可用。
+  const amountFirst =
+    text.match(/[¥￥]\s*(\d+(?:\.\d+)?)[^\d]{0,6}?满\s*(\d+(?:\.\d+)?)/) ??
+    text.match(/(\d+(?:\.\d+)?)\s*元[^\d]{0,4}?满\s*(\d+(?:\.\d+)?)\s*元?/) ??
+    text.match(/减\s*(\d+(?:\.\d+)?)\s*元?[^\d]{0,6}?满\s*(\d+(?:\.\d+)?)/);
+  if (amountFirst) {
+    const amount = toFiniteNumber(amountFirst[1]);
+    const threshold = toFiniteNumber(amountFirst[2]);
+    if (threshold !== null && amount !== null) {
+      return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold };
+    }
+  }
+  // 4) 明确的无门槛写法。
   const noThreshold = text.match(/(?:无门槛|无使用门槛|不限金额|任意金额)\s*(?:立减|减)?\s*(\d+(?:\.\d+)?)/);
   if (noThreshold) {
     const amount = toFiniteNumber(noThreshold[1]);
@@ -462,16 +513,36 @@ function parseDiscount(text: string): ParsedDiscount | null {
       return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold: 0 };
     }
   }
-  const percentMatch = text.match(/(\d+(?:\.\d+)?)\s*折(?:\s*(?:最高|最多)?减\s*(\d+(?:\.\d+)?))?/);
+  // 5) 立减 / 红包（无门槛）：立减10元 / 红包5元。
+  const instant = text.match(/(?:立减|红包)\s*(\d+(?:\.\d+)?)\s*元?/);
+  if (instant) {
+    const amount = toFiniteNumber(instant[1]);
+    if (amount !== null) {
+      return { kind: 'fixed_amount', amount, percent: null, maxDiscount: null, threshold: 0 };
+    }
+  }
+  // 6) 折扣：8.5折 / 85折 / 95折，支持「最高减50元 / 封顶50元」。
+  const percentMatch = text.match(
+    /(\d+(?:\.\d+)?)\s*折(?:\s*(?:(?:最高|最多|封顶)\s*(?:减)?|(?:立减|减))\s*(\d+(?:\.\d+)?))?/,
+  );
   if (percentMatch) {
     const rate = toFiniteNumber(percentMatch[1]);
-    if (rate !== null && rate > 0 && rate < 10) {
+    let percent: number | null = null;
+    if (rate !== null) {
+      // 60–99 折按两位整数折扣换算（85折 → 6.0–9.9 折，即减 15%）；<10 折沿用小数折扣。
+      if (rate >= 60 && rate <= 99) percent = Math.round((100 - rate) * 100) / 100;
+      else if (rate > 0 && rate < 10) percent = Math.round((10 - rate) * 10 * 100) / 100;
+    }
+    if (percent !== null) {
       const thresholdMatch = text.match(/满\s*(\d+(?:\.\d+)?)/);
+      const capMatch = percentMatch[2]
+        ? percentMatch[2]
+        : (text.match(/(?:最高|最多|封顶)\s*(?:减)?\s*(\d+(?:\.\d+)?)/)?.[1] ?? undefined);
       return {
         kind: 'percent',
         amount: null,
-        percent: Math.round((10 - rate) * 10 * 100) / 100,
-        maxDiscount: toFiniteNumber(percentMatch[2]),
+        percent,
+        maxDiscount: toFiniteNumber(capMatch),
         threshold: toFiniteNumber(thresholdMatch?.[1]) ?? 0,
       };
     }
@@ -489,6 +560,28 @@ function sanitizeCouponTitle(text: string): string {
     .replace(/\s+/g, ' ')
     .trim();
   return (cleaned || '优惠券').slice(0, 80);
+}
+
+/** 无面额免费互动入口（签到 / 砸金蛋）在点击前拿不到券面时的兜底标题。 */
+const INTERACTION_ENTRY_TITLES: Record<string, string> = {
+  checkin_page: '每日签到红包',
+  egg_smash_page: '砸金蛋免费红包',
+};
+
+/**
+ * 无面额互动入口的标题：优先取卡片上带「签到 / 砸金蛋 / 红包」的那段文案，
+ * 取不到或净化后为空时退回入口中文名。
+ */
+function interactionCouponTitle(entry: ClaimEntry, rawText: string): string {
+  const fallback = INTERACTION_ENTRY_TITLES[entry] ?? '免费领券入口';
+  const text = (typeof rawText === 'string' ? rawText : '').replace(/\s+/g, ' ').trim();
+  if (!text) return fallback;
+  const segment = text
+    .split(/[|｜·,，;；]/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0 && /签到|砸金蛋|红包|券|领/.test(part) && !isUnsafeClaimButton(part));
+  const cleaned = sanitizeCouponTitle(segment ?? text);
+  return cleaned && cleaned !== '优惠券' ? cleaned.slice(0, 60) : fallback;
 }
 
 function parseCouponStatus(text: string): CouponStatus {
@@ -630,6 +723,8 @@ interface DomNodeLike {
   textContent?: string | null;
   tagName?: string;
   children?: ArrayLike<unknown>;
+  /** 真实 DOM 的父元素链：券卡片容器兜底向上查找用（假 DOM 可不实现）。 */
+  parentElement?: DomNodeLike | null;
   closest?: (selector: string) => DomNodeLike | null;
   setAttribute?: (name: string, value: string) => void;
   getAttribute?: (name: string) => string | null;
@@ -722,6 +817,17 @@ function cardradarSwitchToQrLoginTab(): boolean {
     }
   }
   return false;
+}
+
+/**
+ * 页面轻滚一次，触发懒加载券列表渲染。
+ *
+ * ⚠️ 与其它 `page.evaluate` 回调一样必须 100% 自包含；只调 `globalThis.scrollBy`，
+ * 假 DOM 没有 `scrollBy` 时静默跳过。
+ */
+function cardradarLightScroll(): void {
+  const holder = globalThis as unknown as { scrollBy?: (x: number, y: number) => void };
+  if (typeof holder.scrollBy === 'function') holder.scrollBy(0, 320);
 }
 
 /**
@@ -830,7 +936,7 @@ function cardradarCollectCouponCards(): string[] {
   const push = (value: string): void => {
     const text = value.replace(/\s+/g, ' ').trim();
     if (!text || text.length > 500) return;
-    if (!/券|满|折|减|领/.test(text)) return;
+    if (!/券|满|折|减|领|红包|签到|砸金蛋/.test(text)) return;
     if (seen.has(text)) return;
     seen.add(text);
     out.push(text);
@@ -842,6 +948,25 @@ function cardradarCollectCouponCards(): string[] {
     if (!node) continue;
     push(node.innerText ?? node.textContent ?? '');
     if (out.length >= 80) break;
+  }
+  // 现网券卡片经常没有 coupon/card 类名，只是普通块级节点：常规选择器结果不足时，
+  // 补扫一轮含券面 / 金额关键词的块级文本（去重后交给外层统一解析）。
+  if (out.length < 3) {
+    let blocks: ArrayLike<DomNodeLike> = [];
+    try {
+      blocks = doc.querySelectorAll('div, span, p, section, li');
+    } catch {
+      blocks = [];
+    }
+    const blockLimit = Math.min(blocks.length, 200);
+    for (let index = 0; index < blockLimit; index += 1) {
+      const node = blocks[index];
+      if (!node) continue;
+      const text = node.innerText ?? node.textContent ?? '';
+      if (!/券|满|折|减|红包|签到|砸金蛋/.test(text)) continue;
+      push(text);
+      if (out.length >= 80) break;
+    }
   }
   if (out.length === 0) {
     const body = doc.body?.innerText ?? doc.body?.textContent ?? '';
@@ -863,10 +988,22 @@ function cardradarCollectClaimCandidates(): ClaimCandidate[] {
   const globalWithDom = globalThis as unknown as { document?: DomDocumentLike };
   const doc = globalWithDom.document ?? null;
   if (!doc) return [];
+  // 以下正则必须写在函数体内：序列化进浏览器后模块常量不可见。
+  const safeVerbPattern = /领取|领券|免费领|抢券|签到|砸金蛋|红包/;
+  const unsafePattern =
+    /支付|付款|下单|购买|结算|开通|续费|自动扣费|试用|体验卡|省钱月卡|月卡|会员|年卡|季卡|连续包月|免密|先用后付|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|绑定银行卡|实付|加购|加入购物车|购物车/i;
+  const nonClaimablePattern = /已领取|已使用|已核销|已过期|已失效|已抢光|去使用|立即使用|可使用|待领取|未领取/;
   const nodes = doc.querySelectorAll(
     'button, [role="button"], a, [class*="btn"], [class*="button"], [class*="coupon"] [class*="btn"]',
   );
   const out: ClaimCandidate[] = [];
+  const seen = new Set<string>();
+  const remember = (text: string, cardText: string): boolean => {
+    const key = `${text}|${cardText}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
   const limit = Math.min(nodes.length, 120);
   for (let index = 0; index < limit; index += 1) {
     const node = nodes[index];
@@ -875,9 +1012,54 @@ function cardradarCollectClaimCandidates(): ClaimCandidate[] {
     if (!text) continue;
     const card = node.closest?.('[class*="coupon"], [class*="card"], li') ?? node;
     const cardText = (card.innerText ?? card.textContent ?? text).replace(/\s+/g, ' ').trim();
+    if (!remember(text, cardText)) continue;
     const attribute = `data-cardradar-claim-${index}`;
     node.setAttribute?.(attribute, '1');
     const cardAttribute = `data-cardradar-card-${index}`;
+    card.setAttribute?.(cardAttribute, '1');
+    out.push({
+      text,
+      cardText,
+      selector: `[${attribute}="1"]`,
+      cardSelector: `[${cardAttribute}="1"]`,
+    });
+  }
+  // 真实拼多多 H5 的「立即领取 / 免费领 / 砸金蛋」经常是裸 `<div>` / `<span>` 叶子节点，
+  // 既没有 button 标签也没有 btn 类名；补扫一轮安全文案的叶子节点，并向上找券卡片容器。
+  let leaves: ArrayLike<DomNodeLike> = [];
+  try {
+    leaves = doc.querySelectorAll('div, span');
+  } catch {
+    leaves = [];
+  }
+  const leafLimit = Math.min(leaves.length, 240);
+  for (let index = 0; index < leafLimit && out.length < 160; index += 1) {
+    const node = leaves[index];
+    if (!node) continue;
+    if ((node.children?.length ?? 0) !== 0) continue;
+    const text = (node.innerText ?? node.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length < 2 || text.length > 20) continue;
+    if (unsafePattern.test(text) || nonClaimablePattern.test(text)) continue;
+    if (!safeVerbPattern.test(text)) continue;
+    let card = node.closest?.('[class*="coupon"], [class*="card"], li') ?? null;
+    if (!card) {
+      // 没有语义类名时，向上找最近「短文本 + 券面关键词」的祖先作为卡片容器。
+      let cursor = node.parentElement ?? null;
+      for (let depth = 0; cursor && depth < 6; depth += 1) {
+        const candidateText = (cursor.innerText ?? cursor.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (candidateText && candidateText.length <= 400 && /券|满|折|减|红包|签到|砸金蛋/.test(candidateText)) {
+          card = cursor;
+          break;
+        }
+        cursor = cursor.parentElement ?? null;
+      }
+    }
+    if (!card) card = node;
+    const cardText = (card.innerText ?? card.textContent ?? text).replace(/\s+/g, ' ').trim() || text;
+    if (!remember(text, cardText)) continue;
+    const attribute = `data-cardradar-claim-x${index}`;
+    node.setAttribute?.(attribute, '1');
+    const cardAttribute = `data-cardradar-card-x${index}`;
     card.setAttribute?.(cardAttribute, '1');
     out.push({
       text,
@@ -1546,6 +1728,68 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     );
   }
 
+  /**
+   * 现网领券入口是纯 SPA：`domcontentloaded` 时券列表往往还没渲染。
+   *
+   * 只有真实 Puppeteer 页才带 `waitForTimeout`（离线单测的假页没有该方法），
+   * 因此这里天然对单测零影响。等待后轻滚一次，触发懒加载，再做验证检测与扫描。
+   */
+  private async warmUpSpaPage(page: DesktopPage): Promise<void> {
+    const pageWithWait = page as DesktopPage & { waitForTimeout?: (delay: number) => Promise<unknown> };
+    if (typeof pageWithWait.waitForTimeout !== 'function') return;
+    try {
+      await pageWithWait.waitForTimeout(SPA_RENDER_WAIT_MS);
+    } catch {
+      return;
+    }
+    try {
+      await page.evaluate(cardradarLightScroll);
+    } catch {
+      // 轻滚失败不影响后续扫描：懒加载只是「尽力」。
+    }
+  }
+
+  /**
+   * 无面额免费互动入口（每日签到 / 砸金蛋）的确定性券 id。
+   *
+   * 点击前页面不展示具体面额，因此不能按券面生成 id；这里只按「入口 + 券种」算
+   * sha256，保证 `readCouponEntry` 与 `claimCoupon` 两侧算出同一个 id。
+   */
+  private buildInteractionCouponId(entry: ClaimEntry): string {
+    const type = ENTRY_COUPON_TYPES[entry] ?? 'promo_general';
+    const hash = createHash('sha256')
+      .update(`interaction|${type}|${entry}|free`)
+      .digest('hex')
+      .slice(0, 12);
+    return `${type}:${entry}:${hash}`;
+  }
+
+  /** 为签到 / 砸金蛋这类「领完才出面额」的免费入口生成一条安全券条目。 */
+  private buildInteractionCoupon(entry: ClaimEntry, rawText: string, status: CouponStatus): CouponItem {
+    const now = this.now();
+    return {
+      id: this.buildInteractionCouponId(entry),
+      type: ENTRY_COUPON_TYPES[entry] ?? 'promo_general',
+      title: interactionCouponTitle(entry, rawText),
+      discountKind: 'fixed_amount',
+      amount: null,
+      percent: null,
+      maxDiscount: null,
+      threshold: 0,
+      scope: 'all',
+      scopeRefs: [],
+      regionCode: null,
+      shopId: null,
+      validFrom: now.toISOString(),
+      validTo: new Date(now.getTime() + 7 * 86_400_000 - 1).toISOString(),
+      claimedAt: status === 'available' ? now.toISOString() : null,
+      status,
+      sourceEntry: entry,
+      stackable: true,
+      requiresVerify: false,
+    };
+  }
+
   // ---- PddCoreAdapter 实现 ----
 
   async startQrLogin(): Promise<AdapterResult<QrLoginSession>> {
@@ -1671,6 +1915,7 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         this.assertLockAlive();
         const { browser, page } = await this.ensureBrowser();
         await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        await this.warmUpSpaPage(page);
         await this.assertNoVerification(page);
 
         const cookies = await this.readCookies(browser);
@@ -1681,7 +1926,23 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
 
         const raw = await this.readCouponCards(page);
         await this.assertNoVerification(page);
-        const items = parseCouponCardsFromText(raw, entry, this.now());
+        let items = parseCouponCardsFromText(raw, entry, this.now());
+        // 每日签到 / 砸金蛋这类免费互动入口，点击前页面上常常没有具体面额：
+        // 只要存在通过安全校验的候选按钮，就生成一条 pending_claim 条目去领取，
+        // 领完的真实红包由「领后自动同步券包」补齐，绝不因为无面额而整页跳过。
+        if (items.length === 0 && (entry === 'checkin_page' || entry === 'egg_smash_page')) {
+          const candidates = await this.collectClaimCandidates(page);
+          const safeCandidate = candidates.find(
+            (candidate) =>
+              candidate.text.trim().length > 0 &&
+              isSafeFreeClaimButton(candidate.text) &&
+              !isUnsafeClaimButton(candidate.text) &&
+              !isUnsafeClaimButton(candidate.cardText),
+          );
+          if (safeCandidate) {
+            items = [this.buildInteractionCoupon(entry, safeCandidate.cardText || safeCandidate.text, 'pending_claim')];
+          }
+        }
         if (items.length === 0 && raw.length === 0 && !COUPON_PAGE_HINT_PATTERN.test(bodyText)) {
           throw new PageShapeChangedError('领券入口页未识别到券卡片');
         }
@@ -1705,6 +1966,7 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         }
         const { browser, page } = await this.ensureBrowser();
         await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        await this.warmUpSpaPage(page);
         await this.assertNoVerification(page);
 
         const cookies = await this.readCookies(browser);
@@ -1717,19 +1979,32 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         const candidates = rawCandidates.filter(
           (candidate) => candidate.text.trim().length > 0 && candidate.selector.trim().length > 0,
         );
-        const matching = candidates.filter((candidate) =>
-          parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
-            (item) => item.id === couponId,
-          ),
-        );
+        // 无面额免费互动入口（签到 / 砸金蛋）按确定性 id 匹配安全候选。
+        const interactionTarget =
+          (entry === 'checkin_page' || entry === 'egg_smash_page') &&
+          couponId === this.buildInteractionCouponId(entry);
+        const matching = interactionTarget
+          ? candidates.filter((candidate) => !isUnsafeClaimButton(candidate.cardText))
+          : candidates.filter((candidate) =>
+              parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
+                (item) => item.id === couponId,
+              ),
+            );
         // 只把仍未领取（pending_claim）的卡片纳入可点击候选，避免重复点击已领取券。
-        const claimable = matching.filter((candidate) =>
-          parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
-            (item) => item.id === couponId && item.status === 'pending_claim',
-          ),
-        );
+        const claimable = interactionTarget
+          ? matching
+          : matching.filter((candidate) =>
+              parseCouponCardsFromText([candidate.cardText], entry, this.now()).some(
+                (item) => item.id === couponId && item.status === 'pending_claim',
+              ),
+            );
+        // 双重安全校验：按钮文案与外层卡片文案都要干净，防止「省钱月卡 / 开通会员」
+        // 卡片里那个写着「免费领取」的按钮被误点。
         const safeCandidates = claimable.filter(
-          (candidate) => isSafeFreeClaimButton(candidate.text) && !isUnsafeClaimButton(candidate.text),
+          (candidate) =>
+            isSafeFreeClaimButton(candidate.text) &&
+            !isUnsafeClaimButton(candidate.text) &&
+            !isUnsafeClaimButton(candidate.cardText),
         );
 
         if (safeCandidates.length === 0) {
@@ -1765,7 +2040,12 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         }
 
         const target = safeCandidates[0];
-        if (!target || !isSafeFreeClaimButton(target.text) || isUnsafeClaimButton(target.text)) {
+        if (
+          !target ||
+          !isSafeFreeClaimButton(target.text) ||
+          isUnsafeClaimButton(target.text) ||
+          isUnsafeClaimButton(target.cardText)
+        ) {
           return {
             ok: false,
             error: {
@@ -1897,9 +2177,17 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
       : null;
     // 状态从 pending_claim 变成 available 也算成功信号（比文案更硬）。
     const statusChanged = parsedLive?.status === 'available';
+    // 无面额互动入口（签到 / 砸金蛋）没有可解析的券面，只能看明确的成功文案。
+    const interactionTarget =
+      (entry === 'checkin_page' || entry === 'egg_smash_page') &&
+      couponId === this.buildInteractionCouponId(entry);
     const successSignal =
       CLAIM_SUCCESS_PATTERN.test(scopedText) ||
       CLAIM_SUCCESS_TOAST_PATTERN.test(bodyText) ||
+      // 互动入口的成功 toast 文案与「领取成功」不同（签到成功 / 砸蛋成功），
+      // 但只认互动专属文案，避免被页面上其它券的「已领取」误判。
+      (interactionTarget &&
+        (INTERACTION_SUCCESS_PATTERN.test(scopedText) || /签到成功|砸蛋成功|砸金蛋成功/.test(bodyText))) ||
       statusChanged;
 
     const failure = CLAIM_FAILURE_PATTERN.exec(`${scopedText}\n${bodyText}`)?.[0] ?? null;
@@ -1923,7 +2211,7 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     const base =
       parsedLive ??
       parseCouponCardsFromText([target.cardText], entry, this.now()).find((item) => item.id === couponId) ??
-      null;
+      (interactionTarget ? this.buildInteractionCoupon(entry, target.cardText || target.text, 'pending_claim') : null);
     const coupon: CouponItem | null = base
       ? {
           ...base,

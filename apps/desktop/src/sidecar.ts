@@ -359,10 +359,21 @@ const updateApplySchema = z.object({
   restart: z.boolean().optional(),
 });
 
-const PDD_CLAIM_ENTRIES = ['brand_subsidy_activity', 'coupon_center', 'checkin_page'] as const;
+/**
+ * 桌面端可自动领取的免费入口（4 个）。
+ *
+ * 红线：绝不包含付费 `monthly_card`（省钱月卡 / 连续包月），
+ * 也绝不包含需要人工操作的 `personal_center`。
+ */
+const PDD_CLAIM_ENTRIES = [
+  'brand_subsidy_activity',
+  'coupon_center',
+  'checkin_page',
+  'egg_smash_page',
+] as const;
 
 const claimRunSchema = z.object({
-  entries: z.array(z.enum(PDD_CLAIM_ENTRIES)).max(3).optional(),
+  entries: z.array(z.enum(PDD_CLAIM_ENTRIES)).max(4).optional(),
 });
 
 const DEFAULT_CLAIM_POLICY: ClaimQueuePolicy = {
@@ -3007,7 +3018,37 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         writeJsonFileAtomic(walletPath, wallet);
       }
 
-      const halted = summary.stoppedBy === 'need_verify';
+      let halted = summary.stoppedBy === 'need_verify';
+      // 领券成功后自动回读一次券包：签到 / 砸金蛋这类入口点击前不展示面额，
+      // 真实红包要等领完才出现在券包里。只做「合并」，其它读取失败绝不覆盖已领结果；
+      // 回读命中 NEED_VERIFY 时同样立刻熔断，避免继续自动操作。
+      if (!halted && summary.claimed > 0) {
+        let syncedWallet: UserCouponWallet | null = null;
+        try {
+          const synced = await adapter.readCouponWallet();
+          if (!synced.ok) {
+            if (synced.error.code === 'NEED_VERIFY') halted = true;
+          } else {
+            syncedWallet = synced.value;
+          }
+        } catch {
+          // 回读是「尽力而为」：网络 / 页面结构异常都不影响本轮已确认的领取结果。
+          syncedWallet = null;
+        }
+        if (syncedWallet) {
+          const fresh = syncedWallet.items.filter((item) => item.status === 'available');
+          if (fresh.length > 0 || wallet === null) {
+            wallet = mergeCouponsIntoWallet(
+              [...claimedCoupons, ...fresh],
+              syncedWallet.accountLabel?.trim() ||
+                wallet?.accountLabel ||
+                sessionMachine.snapshot.accountLabel ||
+                undefined,
+            );
+            writeJsonFileAtomic(walletPath, wallet);
+          }
+        }
+      }
       if (halted) {
         claimHalted = true;
         await syncSessionFromAdapter(adapter).catch(() => undefined);

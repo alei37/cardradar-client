@@ -60,8 +60,13 @@ export interface OpenCouponBrowserResult {
   coupons?: unknown;
 }
 
+/** 打开领券浏览器时的可选行为：`autoSweep` 表示页面就绪后自动巡航 4 个免费入口。 */
+export interface OpenCouponBrowserOptions {
+  autoSweep?: boolean;
+}
+
 export interface PddWebViewBridgePlugin {
-  openCouponBrowser(options?: { entry?: string }): Promise<OpenCouponBrowserResult>;
+  openCouponBrowser(options?: { entry?: string; autoSweep?: boolean }): Promise<OpenCouponBrowserResult>;
   getSessionState(): Promise<NativePddSession>;
   logout(): Promise<{ ok: boolean; message: string }>;
 }
@@ -144,13 +149,28 @@ function webPreviewUnavailable<T extends { message: string }>(fallback: T): T {
 // 3. 领券浏览器
 // ---------------------------------------------------------------------------
 
-/** 打开内置拼多多领券浏览器（只领券，不支付、不下单）。 */
-export async function openCouponBrowser(entry?: string): Promise<OpenCouponBrowserResult> {
+/**
+ * 打开内置拼多多领券浏览器（只领券，不支付、不下单）。
+ *
+ * @param entry 固定入口 id；`egg_smash_page` 为砸金蛋红包页。
+ * @param options.autoSweep 为 true 时，原生页面加载就绪后自动依次巡航
+ *   `brand_subsidy_activity → coupon_center → checkin_page → egg_smash_page`，
+ *   每页只领通过护栏校验的免费券；遇到安全验证或未登录立即停手。
+ */
+export async function openCouponBrowser(
+  entry?: string,
+  options?: OpenCouponBrowserOptions,
+): Promise<OpenCouponBrowserResult> {
   if (!isNativeApp()) {
     return { opened: false, message: WEB_PREVIEW_NOTICE };
   }
   try {
-    return await PddWebViewBridge.openCouponBrowser(entry ? { entry } : undefined);
+    const payload: { entry?: string; autoSweep?: boolean } = {};
+    if (typeof entry === 'string' && entry.trim()) payload.entry = entry.trim();
+    if (options?.autoSweep === true) payload.autoSweep = true;
+    return await PddWebViewBridge.openCouponBrowser(
+      Object.keys(payload).length > 0 ? payload : undefined,
+    );
   } catch (error) {
     return {
       opened: false,

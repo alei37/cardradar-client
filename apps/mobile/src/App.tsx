@@ -487,13 +487,16 @@ function MobileApp() {
   if (loading) {
     return (
       <div className="app">
-        <Topbar />
-        <main className="boot-screen">
-          <div>
-            <p className="boot-title">正在读取本机数据</p>
-            <p className="boot-desc">公开报价快照、券包、心愿单与收藏柜都从本机 IndexedDB 读取。</p>
-          </div>
-        </main>
+        <Sidebar tab="prices" wishlistHitCount={0} onSelect={() => undefined} />
+        <div className="app-shell">
+          <Topbar />
+          <main className="boot-screen">
+            <div>
+              <p className="boot-title">正在读取本机数据</p>
+              <p className="boot-desc">公开报价快照、券包、心愿单与收藏柜都从本机 IndexedDB 读取。</p>
+            </div>
+          </main>
+        </div>
       </div>
     );
   }
@@ -501,137 +504,143 @@ function MobileApp() {
   if (bootError) {
     return (
       <div className="app">
-        <Topbar />
-        <main className="boot-screen">
-          <div>
-            <p className="boot-title">本机数据读取失败</p>
-            <p className="boot-desc">{bootError}</p>
-            <button type="button" className="button button-primary" onClick={() => window.location.reload()}>
-              重新加载
-            </button>
-          </div>
-        </main>
+        <Sidebar tab="prices" wishlistHitCount={0} onSelect={() => undefined} />
+        <div className="app-shell">
+          <Topbar />
+          <main className="boot-screen">
+            <div>
+              <p className="boot-title">本机数据读取失败</p>
+              <p className="boot-desc">{bootError}</p>
+              <button type="button" className="button button-primary" onClick={() => window.location.reload()}>
+                重新加载
+              </button>
+            </div>
+          </main>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="app">
-      <Topbar />
+      <Sidebar tab={tab} wishlistHitCount={wishlistHitCount} onSelect={setTab} />
+      <div className="app-shell">
+        <Topbar />
 
-      {updateInfo && !updateBarDismissed ? (
-        <div className="update-bar" role="status">
-          <CloudDownload size={18} aria-hidden="true" />
-          <div className="update-copy">
-            <strong>发现新版本 v{updateInfo.latestVersion}</strong>
-            <span>
-              当前 v{APP_VERSION}
-              {updateInfo.mirrorPreferred ? ' · 优先国内镜像' : ' · 开源仓库 Release'}
-            </span>
+        {updateInfo && !updateBarDismissed ? (
+          <div className="update-bar" role="status">
+            <CloudDownload size={18} aria-hidden="true" />
+            <div className="update-copy">
+              <strong>发现新版本 v{updateInfo.latestVersion}</strong>
+              <span>
+                当前 v{APP_VERSION}
+                {updateInfo.mirrorPreferred ? ' · 优先国内镜像' : ' · 开源仓库 Release'}
+              </span>
+            </div>
+            <a
+              className="update-link"
+              href={updateInfo.downloadUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              下载新版 APK
+            </a>
+            <button
+              type="button"
+              className="icon-button"
+              onClick={() => setUpdateBarDismissed(true)}
+              aria-label="关闭更新提示"
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
           </div>
-          <a
-            className="update-link"
-            href={updateInfo.downloadUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            下载新版 APK
-          </a>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setUpdateBarDismissed(true)}
-            aria-label="关闭更新提示"
-          >
-            <X size={18} aria-hidden="true" />
-          </button>
-        </div>
-      ) : null}
+        ) : null}
 
-      <main className="app-main" ref={mainRef}>
-        <div className="app-main-inner">
-          {tab === 'prices' ? (
-            <PricesView
-              games={games}
-              wallet={wallet}
-              wishlist={wishlist}
-              subsidySlugs={subsidySlugs}
-              fxRates={snapshot?.payload?.fxRates ?? {}}
-              lastSyncedAt={snapshot?.lastSyncedAt ?? null}
-              syncing={syncing}
-              onSync={manualSync}
-              onSaveWishlist={saveWishlistItem}
-              onAddCollection={addCollectionItem}
-              notify={notify}
-            />
-          ) : null}
+        <main className="app-main" ref={mainRef}>
+          <div className="app-main-inner">
+            {tab === 'prices' ? (
+              <PricesView
+                games={games}
+                wallet={wallet}
+                wishlist={wishlist}
+                subsidySlugs={subsidySlugs}
+                fxRates={snapshot?.payload?.fxRates ?? {}}
+                lastSyncedAt={snapshot?.lastSyncedAt ?? null}
+                syncing={syncing}
+                onSync={manualSync}
+                onSaveWishlist={saveWishlistItem}
+                onAddCollection={addCollectionItem}
+                notify={notify}
+              />
+            ) : null}
 
-          {tab === 'coupons' ? (
-            <CouponsView wallet={wallet} onWalletChange={changeWallet} notify={notify} />
-          ) : null}
+            {tab === 'coupons' ? (
+              <CouponsView wallet={wallet} onWalletChange={changeWallet} notify={notify} />
+            ) : null}
 
-          {tab === 'wishlist' ? (
-            <WishlistView
-              games={games}
-              wallet={wallet}
-              wishlist={wishlist}
-              alertConfig={alertConfig}
-              alertHits={alertHits}
-              onSaveWishlist={saveWishlistItem}
-              onRemoveWishlist={removeWishlistItem}
-              onUpdateAlertConfig={updateAlertConfig}
-              onRefreshHits={refreshAlertHits}
-              notify={notify}
-            />
-          ) : null}
+            {tab === 'wishlist' ? (
+              <WishlistView
+                games={games}
+                wallet={wallet}
+                wishlist={wishlist}
+                alertConfig={alertConfig}
+                alertHits={alertHits}
+                onSaveWishlist={saveWishlistItem}
+                onRemoveWishlist={removeWishlistItem}
+                onUpdateAlertConfig={updateAlertConfig}
+                onRefreshHits={refreshAlertHits}
+                notify={notify}
+              />
+            ) : null}
 
-          {tab === 'cabinet' ? (
-            <CabinetView
-              games={games}
-              collection={collection}
-              theme={theme}
-              lastSyncedAt={snapshot?.lastSyncedAt ?? null}
-              syncing={syncing}
-              updateInfo={updateInfo}
-              onThemeChange={changeTheme}
-              onSync={manualSync}
-              onCollectionChange={changeCollection}
-              onReload={reloadUserData}
-              onCheckUpdate={() => checkForUpdate(false)}
-              notify={notify}
-            />
-          ) : null}
-        </div>
-      </main>
+            {tab === 'cabinet' ? (
+              <CabinetView
+                games={games}
+                collection={collection}
+                theme={theme}
+                lastSyncedAt={snapshot?.lastSyncedAt ?? null}
+                syncing={syncing}
+                updateInfo={updateInfo}
+                onThemeChange={changeTheme}
+                onSync={manualSync}
+                onCollectionChange={changeCollection}
+                onReload={reloadUserData}
+                onCheckUpdate={() => checkForUpdate(false)}
+                notify={notify}
+              />
+            ) : null}
+          </div>
+        </main>
 
-      <nav className="tabbar" aria-label="主导航">
-        <div className="tabbar-inner">
-          {TABS.map(({ key, label, Icon }) => {
-            const active = tab === key;
-            const badge = key === 'wishlist' ? wishlistHitCount : 0;
-            return (
-              <button
-                key={key}
-                type="button"
-                className={`tab ${active ? 'is-active' : ''}`}
-                aria-current={active ? 'page' : undefined}
-                aria-label={badge > 0 ? `${label}，${badge} 个命中` : label}
-                onClick={() => setTab(key)}
-              >
-                <span className="tab-icon">
-                  <Icon size={21} strokeWidth={active ? 2.2 : 1.9} aria-hidden="true" />
-                  {badge > 0 ? (
-                    <span className="tab-badge" aria-hidden="true">
-                      {badge > 99 ? '99+' : badge}
-                    </span>
-                  ) : null}
-                </span>
-                <span className="tab-label">{label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+        <nav className="tabbar" aria-label="主导航">
+          <div className="tabbar-inner">
+            {TABS.map(({ key, label, Icon }) => {
+              const active = tab === key;
+              const badge = key === 'wishlist' ? wishlistHitCount : 0;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={`tab ${active ? 'is-active' : ''}`}
+                  aria-current={active ? 'page' : undefined}
+                  aria-label={badge > 0 ? `${label}，${badge} 个命中` : label}
+                  onClick={() => setTab(key)}
+                >
+                  <span className="tab-icon">
+                    <Icon size={21} strokeWidth={active ? 2.2 : 1.9} aria-hidden="true" />
+                    {badge > 0 ? (
+                      <span className="tab-badge" aria-hidden="true">
+                        {badge > 99 ? '99+' : badge}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="tab-label">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      </div>
 
       {toast ? (
         <div className={`toast is-${toast.tone}`} role="status" key={toast.id}>
@@ -639,6 +648,59 @@ function MobileApp() {
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** 平板横屏侧边栏：顶部红条品牌 + 4 个纵向大触控 Tab（含心愿单徽标）+ 底部版本芯片。 */
+function Sidebar({
+  tab,
+  wishlistHitCount,
+  onSelect,
+}: {
+  tab: TabKey;
+  wishlistHitCount: number;
+  onSelect: (next: TabKey) => void;
+}) {
+  return (
+    <aside className="sidebar" aria-label="侧边导航">
+      <div className="sidebar-brand">
+        <span className="sidebar-brand-mark" aria-hidden="true" />
+        <span className="sidebar-brand-text">
+          <strong>卡带雷达</strong>
+          <span>移动查价工作台</span>
+        </span>
+      </div>
+      <nav className="sidebar-nav" aria-label="主导航">
+        {TABS.map(({ key, label, Icon }) => {
+          const active = tab === key;
+          const badge = key === 'wishlist' ? wishlistHitCount : 0;
+          return (
+            <button
+              key={key}
+              type="button"
+              className={`sidebar-tab ${active ? 'is-active' : ''}`}
+              aria-current={active ? 'page' : undefined}
+              aria-label={badge > 0 ? `${label}，${badge} 个命中` : label}
+              onClick={() => onSelect(key)}
+            >
+              <span className="sidebar-tab-icon">
+                <Icon size={22} strokeWidth={active ? 2.2 : 1.9} aria-hidden="true" />
+              </span>
+              <span className="sidebar-tab-label">{label}</span>
+              {badge > 0 ? (
+                <span className="sidebar-badge" aria-hidden="true">
+                  {badge > 99 ? '99+' : badge}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </nav>
+      <div className="sidebar-foot">
+        <span className="version-chip">v{APP_VERSION}</span>
+        <span className="sidebar-foot-note">本机数据 · 不下单</span>
+      </div>
+    </aside>
   );
 }
 

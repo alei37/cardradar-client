@@ -145,7 +145,7 @@ interface PddApiError {
   message: string;
 }
 
-type ClaimEntry = 'brand_subsidy_activity' | 'coupon_center' | 'checkin_page';
+type ClaimEntry = 'brand_subsidy_activity' | 'coupon_center' | 'checkin_page' | 'egg_smash_page';
 
 type ClaimResultStatus =
   | 'claimed'
@@ -327,6 +327,7 @@ const CLAIM_ENTRY_OPTIONS: Array<{ value: ClaimEntry; label: string }> = [
   { value: 'brand_subsidy_activity', label: '百亿补贴活动页' },
   { value: 'coupon_center', label: '领券中心' },
   { value: 'checkin_page', label: '每日签到' },
+  { value: 'egg_smash_page', label: '砸金蛋红包' },
 ];
 const CLAIM_RESULT_LABELS: Record<ClaimResultStatus, string> = {
   claimed: '领到了',
@@ -357,6 +358,7 @@ const CLAIM_ENTRY_HINTS: Record<ClaimEntry, string> = {
   brand_subsidy_activity: '品牌补贴与平台券',
   coupon_center: '商品无门槛券',
   checkin_page: '每日小额签到券',
+  egg_smash_page: '免费砸蛋红包与消费券',
 };
 
 type CouponPresetKind = Parameters<typeof presetCoupon>[0];

@@ -390,12 +390,35 @@ test('unsafe payment / order / cart / points buttons are rejected and free claim
     '自动扣费 9.9',
     '月卡专享 立即领取',
     '续费享 8 折',
+    '会员专享 立即领取',
+    '年卡 5 折',
+    '季卡开通',
+    '连续包月 首月 1 元',
+    '免密支付 立减 10 元',
+    '先用后付 领取',
   ]) {
     assert.equal(isUnsafeClaimButton(text), true, `订阅类入口应拦截：${text}`);
     assert.equal(isSafeFreeClaimButton(text), false, `订阅类入口不应放行：${text}`);
   }
   assert.equal(isSafeFreeClaimButton('立即领取'), true, '普通免费券不应被订阅规则误伤');
   assert.equal(isSafeFreeClaimButton(''), false);
+
+  // P1：免费互动 / 无门槛入口的文案必须放行，且不包含任何付费入口。
+  for (const text of [
+    '免费领',
+    '一键领券',
+    '领消费券',
+    '立即抢券',
+    '抢券',
+    '立即签到',
+    '每日签到',
+    '签到领红包',
+    '领取红包',
+    '砸金蛋',
+  ]) {
+    assert.equal(isSafeFreeClaimButton(text), true, `免费入口应放行：${text}`);
+    assert.equal(isUnsafeClaimButton(text), false, `免费入口不应拦截：${text}`);
+  }
 });
 
 test('detectVerificationPage recognizes verification URLs and texts', () => {
@@ -407,6 +430,10 @@ test('detectVerificationPage recognizes verification URLs and texts', () => {
   assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/', '请输入验证码').reason, 'captcha');
   assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/', '请完成验证').reason, 'captcha');
   assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/', '操作频繁').reason, 'unusual_traffic');
+  // P1：系统繁忙 / 操作过于频繁同样是风控信号，必须稳定触发 unusual_traffic 停手。
+  for (const text of ['系统繁忙', '操作过于频繁', '访问频繁', '请求过于频繁', '系统繁忙，请稍后再试']) {
+    assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/coupon_center.html', text).reason, 'unusual_traffic');
+  }
   assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/', '风险验证').reason, 'risk_control');
   assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/', '安全验证').reason, 'risk_control');
   assert.deepEqual(detectVerificationPage('https://mobile.yangkeduo.com/', '满300减50 立即领取'), {
@@ -560,6 +587,58 @@ test('parseCouponCardsFromText parses thresholds, percent discounts, validity an
   assert.equal(dated[0]?.validTo.startsWith('2026-01-31'), true);
   assert.equal(dated[1]?.validTo.startsWith('2026-02-28'), true);
   assert.notEqual(dated[0]?.id, dated[1]?.id);
+});
+
+test('parseCouponCardsFromText 支持拼多多现网券面写法：满300-50 / ¥50 满300可用 / 85折封顶 / 立减红包', () => {
+  const now = new Date('2026-12-28T00:00:00.000Z');
+  const byTitle = (rawItems: string[]) =>
+    new Map(parseCouponCardsFromText(rawItems, 'coupon_center', now).map((item) => [item.title, item]));
+
+  // 1) 门槛在前，短横线 / 带「元」写法。
+  const dashed = byTitle(['满300-50 立即领取', '满300元-50元 可用']);
+  for (const [title, item] of dashed) {
+    assert.equal(item.discountKind, 'fixed_amount', title);
+    assert.equal(item.amount, 50, title);
+    assert.equal(item.threshold, 300, title);
+  }
+  assert.equal(dashed.size, 2);
+
+  // 2) 金额在前、门槛在后。
+  const amountFirst = byTitle(['¥50 满300可用', '50元 满300元使用', '减50 满300可用']);
+  assert.equal(amountFirst.size, 3);
+  for (const [title, item] of amountFirst) {
+    assert.equal(item.discountKind, 'fixed_amount', title);
+    assert.equal(item.amount, 50, title);
+    assert.equal(item.threshold, 300, title);
+  }
+
+  // 3) 两位整数折扣 + 封顶 / 最高减。
+  const circled = byTitle(['85折 封顶50元', '95折', '8.5折 最高减50']);
+  assert.equal(circled.get('85折 封顶50元')?.discountKind, 'percent');
+  assert.equal(circled.get('85折 封顶50元')?.percent, 15);
+  assert.equal(circled.get('85折 封顶50元')?.maxDiscount, 50);
+  assert.equal(circled.get('85折 封顶50元')?.threshold, 0);
+  assert.equal(circled.get('95折')?.percent, 5);
+  assert.equal(circled.get('95折')?.maxDiscount, null);
+  assert.equal(circled.get('8.5折 最高减50')?.percent, 15);
+  assert.equal(circled.get('8.5折 最高减50')?.maxDiscount, 50);
+
+  // 4) 无门槛立减 / 红包。
+  const instant = byTitle(['立减10元', '红包5元']);
+  assert.equal(instant.get('立减10元')?.discountKind, 'fixed_amount');
+  assert.equal(instant.get('立减10元')?.amount, 10);
+  assert.equal(instant.get('立减10元')?.threshold, 0);
+  assert.equal(instant.get('红包5元')?.amount, 5);
+  assert.equal(instant.get('红包5元')?.threshold, 0);
+
+  // 5) 新写法与付费入口同时出现时，付费文案仍被整条丢弃。
+  const mixed = parseCouponCardsFromText(
+    ['开通会员 满300-50', '省钱月卡 ¥50 满300可用', '满300-50 立即领取'],
+    'coupon_center',
+    now,
+  );
+  assert.equal(mixed.length, 1);
+  assert.equal(mixed[0]?.amount, 50);
 });
 
 // ---------------------------------------------------------------------------
@@ -1352,6 +1431,7 @@ interface MockDomNodeLike {
   getBoundingClientRect(): { width: number; height: number };
   click?(): void;
   closest?(): MockDomNodeLike | null;
+  parentElement?: MockDomNodeLike | null;
 }
 
 interface MockDomOptions {
@@ -1361,6 +1441,7 @@ interface MockDomOptions {
   attrs?: Record<string, string>;
   box?: { width: number; height: number };
   card?: MockDomNodeLike;
+  parentElement?: MockDomNodeLike;
   naturalWidth?: number;
   naturalHeight?: number;
   onClick?: () => void;
@@ -1388,6 +1469,9 @@ function makeMockDomNode(tagName: string, options: MockDomOptions = {}): MockDom
   if (options.naturalHeight !== undefined) node.naturalHeight = options.naturalHeight;
   if (options.onClick) node.click = options.onClick;
   if (options.card) node.closest = () => options.card ?? null;
+  if (options.parentElement) {
+    node.parentElement = options.parentElement;
+  }
   return node;
 }
 
@@ -1672,6 +1756,219 @@ test('全部 page.evaluate 回调在真实序列化隔离作用域内可独立�
       const polled = await adapter.pollQrLogin(qr.value.sessionId);
       assert.equal(polled.ok, false);
       if (!polled.ok) assert.equal(polled.error.code, 'NEED_VERIFY');
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// P1：全渠道免费领券 —— 双层安全过滤、无面额互动入口、真实 H5 叶子节点
+// ---------------------------------------------------------------------------
+
+test('P1 外层卡片含「省钱月卡 / 开通会员」时绝不点击其中的免费领取按钮', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    const couponId =
+      parseCouponCardsFromText(
+        ['满300减50 立即领取'],
+        'coupon_center',
+        new Date('2026-12-28T00:00:00.000Z'),
+      )[0]?.id ?? '';
+    assert.ok(couponId);
+
+    // 付费月卡卡片里的「免费领取」：按钮文案干净，但外层卡片命中禁区。
+    page.candidates = [
+      claimCandidate('免费领取', '省钱月卡 满300减50 免费领取', 'button.monthly-card', '[data-cardradar-card-0="1"]'),
+    ];
+    page.elementTexts['button.monthly-card'] = '免费领取';
+    page.elementTexts['[data-cardradar-card-0="1"]'] = '省钱月卡 满300减50 免费领取';
+    const monthlyCard = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(monthlyCard.ok, true);
+    if (monthlyCard.ok) {
+      assert.notEqual(monthlyCard.value.status, 'claimed');
+      assert.equal(monthlyCard.value.coupon, null);
+    }
+    assert.deepEqual(page.clicks, [], '付费卡片里的按钮绝不能被点');
+
+    // 同一页面同时存在付费卡与真免费卡时，只能点免费卡那张。
+    page.candidates = [
+      claimCandidate('免费领取', '开通会员 满300减50 免费领取', 'button.member-card', '[data-cardradar-card-0="1"]'),
+      claimCandidate('立即领取', '满300减50 立即领取', 'button.free-card', '[data-cardradar-card-1="1"]'),
+    ];
+    page.elementTexts['button.free-card'] = '立即领取';
+    page.elementTexts['[data-cardradar-card-1="1"]'] = '满300减50 立即领取';
+    page.clickEffects['button.free-card'] = {
+      buttonText: '已领取',
+      cardSelector: '[data-cardradar-card-1="1"]',
+      cardText: '满300减50 去使用',
+      bodyText: '优惠券 领取成功',
+    };
+    const picked = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(picked.ok, true);
+    if (picked.ok) assert.equal(picked.value.status, 'claimed');
+    assert.deepEqual(page.clicks, ['button.free-card'], '只能点通过双层安全校验的免费券');
+
+    const snapshot = await adapter.getSessionSnapshot();
+    if (snapshot.ok) assert.notEqual(snapshot.value.state, 'NEED_VERIFY');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P1 checkin_page / egg_smash_page 无面额免费按钮可入队并按确定性 id 领取', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    // 每日签到：页面上没有券面，只有「立即签到」按钮。
+    page.couponCards = [];
+    page.bodyText = '每日签到 领取红包';
+    page.candidates = [
+      claimCandidate('立即签到', '每日签到 领取红包', 'div.checkin-btn', '[data-cardradar-card-0="1"]'),
+    ];
+    page.elementTexts['div.checkin-btn'] = '立即签到';
+    page.elementTexts['[data-cardradar-card-0="1"]'] = '每日签到 领取红包';
+
+    const checkin = await adapter.readCouponEntry('checkin_page');
+    assert.equal(checkin.ok, true, checkin.ok ? '' : checkin.error.message);
+    if (!checkin.ok) throw new Error('签到入口应放行');
+    assert.equal(checkin.value.length, 1);
+    const checkinCoupon = checkin.value[0];
+    assert.ok(checkinCoupon);
+    assert.match(checkinCoupon.id, /^checkin:checkin_page:[0-9a-f]{12}$/);
+    assert.equal(checkinCoupon.status, 'pending_claim');
+    assert.equal(checkinCoupon.amount, null);
+    assert.match(checkinCoupon.title, /签到/);
+
+    // 同一入口两次读取必须得到同一个确定性 id（否则编排器会重复入队）。
+    const checkinAgain = await adapter.readCouponEntry('checkin_page');
+    if (!checkinAgain.ok) throw new Error('签到入口二次读取应成功');
+    assert.equal(checkinAgain.value[0]?.id, checkinCoupon.id);
+
+    page.clickEffects['div.checkin-btn'] = {
+      buttonText: '已签到',
+      cardSelector: '[data-cardradar-card-0="1"]',
+      cardText: '每日签到 领取红包 已签到',
+      bodyText: '签到成功',
+    };
+    const checkinClaim = await adapter.claimCoupon('checkin_page', checkinCoupon.id);
+    assert.equal(checkinClaim.ok, true, checkinClaim.ok ? '' : checkinClaim.error.message);
+    if (!checkinClaim.ok) throw new Error('签到领取应成功');
+    assert.equal(checkinClaim.value.status, 'claimed');
+    assert.equal(checkinClaim.value.coupon?.id, checkinCoupon.id);
+    assert.equal(checkinClaim.value.coupon?.status, 'available');
+    assert.deepEqual(page.clicks, ['div.checkin-btn']);
+
+    // 砸金蛋：同样没有面额，按钮与卡片都必须不命中禁区才放行。
+    page.couponCards = [];
+    page.bodyText = '砸金蛋 免费红包';
+    page.candidates = [
+      claimCandidate('开通会员 免费砸蛋', '开通会员 砸金蛋', 'div.member-egg', '[data-cardradar-card-0="1"]'),
+      claimCandidate('砸金蛋', '砸金蛋 免费红包', 'div.egg-btn', '[data-cardradar-card-1="1"]'),
+    ];
+    page.elementTexts['div.egg-btn'] = '砸金蛋';
+    page.elementTexts['[data-cardradar-card-1="1"]'] = '砸金蛋 免费红包';
+
+    const egg = await adapter.readCouponEntry('egg_smash_page');
+    assert.equal(egg.ok, true, egg.ok ? '' : egg.error.message);
+    if (!egg.ok) throw new Error('砸金蛋入口应放行');
+    assert.equal(egg.value.length, 1);
+    const eggCoupon = egg.value[0];
+    assert.ok(eggCoupon);
+    assert.match(eggCoupon.id, /^egg_smash:egg_smash_page:[0-9a-f]{12}$/);
+    assert.match(eggCoupon.title, /砸金蛋/);
+    assert.equal(eggCoupon.status, 'pending_claim');
+
+    page.clickEffects['div.egg-btn'] = {
+      buttonText: '已砸开',
+      cardSelector: '[data-cardradar-card-1="1"]',
+      cardText: '砸金蛋 免费红包 已砸开',
+      bodyText: '砸蛋成功',
+    };
+    const eggClaim = await adapter.claimCoupon('egg_smash_page', eggCoupon.id);
+    assert.equal(eggClaim.ok, true, eggClaim.ok ? '' : eggClaim.error.message);
+    if (!eggClaim.ok) throw new Error('砸金蛋领取应成功');
+    assert.equal(eggClaim.value.status, 'claimed');
+    assert.equal(eggClaim.value.coupon?.id, eggCoupon.id);
+    assert.deepEqual(page.clicks, ['div.checkin-btn', 'div.egg-btn'], '付费砸蛋入口绝不能被点');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P1 真实 H5：裸 div 券面与 span 叶子按钮都能被收集并完成安全领取', async () => {
+  // A. 常规 class 选择器失效时，补扫含券面关键词的块级文本。
+  await withIsolatedAdapter(
+    (page, cookies) => {
+      cookies.push({ name: 'PDDAccessToken', value: 'isolated-token', domain: '.yangkeduo.com', path: '/' });
+      page.bodyText = '领券中心';
+      const block = makeMockDomNode('DIV', {
+        innerText: '满300-50 领券',
+        selectors: ['div, span', 'div, span, p, section, li'],
+      });
+      page.domNodes = [block];
+      page.clickHook = () => {
+        block.innerText = '已领取';
+        block.textContent = '已领取';
+        page.bodyText = '优惠券 领取成功';
+      };
+    },
+    async (adapter, page) => {
+      const entry = await adapter.readCouponEntry('coupon_center');
+      assert.equal(entry.ok, true, entry.ok ? '' : entry.error.message);
+      if (!entry.ok) throw new Error('块级文本券面应被收集');
+      assert.equal(entry.value.length, 1);
+      const coupon = entry.value[0];
+      assert.ok(coupon);
+      assert.equal(coupon.amount, 50);
+      assert.equal(coupon.threshold, 300);
+
+      const claimed = await adapter.claimCoupon('coupon_center', coupon.id);
+      assert.equal(claimed.ok, true, claimed.ok ? '' : claimed.error.message);
+      if (!claimed.ok) throw new Error('块级 div 按钮应可领取');
+      assert.equal(claimed.value.status, 'claimed');
+      assert.equal(page.clicks.length, 1);
+    },
+  );
+
+  // B. span 叶子按钮 + 向上找最近券卡片容器（无 coupon/card 类名）。
+  await withIsolatedAdapter(
+    (page, cookies) => {
+      cookies.push({ name: 'PDDAccessToken', value: 'isolated-token', domain: '.yangkeduo.com', path: '/' });
+      page.bodyText = '领券中心';
+      const card = makeMockDomNode('DIV', {
+        innerText: '满300减50 免费领取',
+        selectors: ['[class*="coupon"], [class*="Coupon"], [class*="voucher"], [class*="card"], li'],
+        box: { width: 320, height: 96 },
+      });
+      const span = makeMockDomNode('SPAN', {
+        innerText: '免费领取',
+        selectors: ['div, span'],
+        box: { width: 64, height: 24 },
+        parentElement: card,
+      });
+      page.domNodes = [card, span];
+      page.clickHook = () => {
+        span.innerText = '已领取';
+        span.textContent = '已领取';
+        card.innerText = '满300减50 已领取';
+        card.textContent = '满300减50 已领取';
+        page.bodyText = '优惠券 领取成功';
+      };
+    },
+    async (adapter, page) => {
+      const entry = await adapter.readCouponEntry('coupon_center');
+      assert.equal(entry.ok, true, entry.ok ? '' : entry.error.message);
+      if (!entry.ok) throw new Error('券卡片应被收集');
+      assert.equal(entry.value.length, 1);
+      const coupon = entry.value[0];
+      assert.ok(coupon);
+      assert.equal(coupon.amount, 50);
+
+      const claimed = await adapter.claimCoupon('coupon_center', coupon.id);
+      assert.equal(claimed.ok, true, claimed.ok ? '' : claimed.error.message);
+      if (!claimed.ok) throw new Error('span 叶子按钮应可领取');
+      assert.equal(claimed.value.status, 'claimed');
+      assert.match(page.clicks[0] ?? '', /^\[data-cardradar-claim-x\d+="1"\]$/, '必须点到叶子 span 节点');
     },
   );
 });
