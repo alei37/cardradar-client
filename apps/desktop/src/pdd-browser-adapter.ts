@@ -45,16 +45,68 @@ import {
 // ---------------------------------------------------------------------------
 
 const LOGIN_URL = 'https://mobile.yangkeduo.com/login.html';
-const COUPON_WALLET_URL = 'https://mobile.yangkeduo.com/coupon_center.html';
+/** 现网「我的优惠券」真实地址（旧 `coupon_center.html` 会 302 到 portal.html）。 */
+const COUPON_WALLET_URL = 'https://mobile.yangkeduo.com/coupons.html';
 
+/**
+ * 免费领券入口的现网真实地址（2026-12 于 `https://mobile.yangkeduo.com/index.html`
+ * 逐条验证存活；旧占位地址全部 404 后 302 到 `portal.html?redirect_from=...`）。
+ *
+ * `monthly_card` 仅保留映射以维持类型完整，绝不进入自动领券列表。
+ */
 const ENTRY_URLS: Record<ClaimEntry, string> = {
-  brand_subsidy_activity: 'https://mobile.yangkeduo.com/brand_subsidy_activity.html',
-  coupon_center: 'https://mobile.yangkeduo.com/coupon_center.html',
-  checkin_page: 'https://mobile.yangkeduo.com/checkin_page.html',
-  egg_smash_page: 'https://mobile.yangkeduo.com/egg_smash_page.html',
-  monthly_card: 'https://mobile.yangkeduo.com/monthly_card.html',
-  personal_center: 'https://mobile.yangkeduo.com/personal_center.html',
+  brand_subsidy_activity: 'https://mobile.yangkeduo.com/brand_activity_subsidy.html',
+  coupon_center: 'https://mobile.yangkeduo.com/psnl_coupon_center.html?scene_group=10&source=18',
+  checkin_page:
+    'https://mobile.yangkeduo.com/havana_mianfei_packet.html?_pdd_fs=1&_pdd_tc=676666&_pdd_sbs=1',
+  egg_smash_page:
+    'https://mobile.yangkeduo.com/attendance.html?type=1&id=192070&_pdd_fs=1&_pdd_tc=ffffff&_pdd_sbs=1',
+  monthly_card: 'https://mobile.yangkeduo.com/hub_monthly_card.html',
+  personal_center: 'https://mobile.yangkeduo.com/personal.html',
 };
+
+const CLAIM_ENTRY_VALUES: readonly ClaimEntry[] = [
+  'brand_subsidy_activity',
+  'coupon_center',
+  'checkin_page',
+  'egg_smash_page',
+  'monthly_card',
+  'personal_center',
+];
+
+function isClaimEntry(value: string): value is ClaimEntry {
+  return (CLAIM_ENTRY_VALUES as readonly string[]).includes(value);
+}
+
+/**
+ * 付费订阅 / 下单 / 收银台路径片段（URL 级硬护栏）。
+ *
+ * 即使是拼多多官方白名单域名，命中这些片段的页面也绝不打开：`/hub_monthly_card`
+ * 是省钱月卡付费订阅，其余是下单支付链路。
+ */
+const BLOCKED_ACTIVITY_PATH_FRAGMENTS: readonly string[] = [
+  '/hub_monthly_card',
+  '/monthly_card',
+  '/deposit',
+  '/order_checkout',
+  '/pay',
+  '/cashier',
+  '/confirm_order',
+];
+
+/** 入口下线时拼多多会 302 到引导页 / 离线页，命中说明该活动已不存在。 */
+const GUIDANCE_ACTIVITY_PATH_FRAGMENTS: readonly string[] = ['/portal.html', '/offline.html'];
+
+/** 动态免费活动清单只允许拼多多官方移动域名（绝不放行站外地址）。 */
+const SAFE_ACTIVITY_HOSTS: readonly string[] = ['mobile.yangkeduo.com', 'yangkeduo.com'];
+
+/** 入口页跳转引导页 / 离线页时的统一报错文案。 */
+const GUIDANCE_PAGE_MESSAGE = '领券入口页已下线或跳转引导页，可稍后更新活动清单';
+
+/** 首页正文少于 40 字视为 SPA 尚未水合，需要补等。 */
+const SPA_MIN_BODY_TEXT_LENGTH = 40;
+const SPA_HYDRATE_WAIT_MS = 700;
+const SPA_HYDRATE_MAX_ATTEMPTS = 2;
 
 const ENTRY_COUPON_TYPES: Record<ClaimEntry, CouponType> = {
   brand_subsidy_activity: 'platform_subsidy',
@@ -166,7 +218,6 @@ const QR_SCANNED_PATTERN = /已扫码|扫描成功|请在手机上确认|请在�
  * 文案也会触发误判，导致 healthy 会话被误熔断。这里只保留语义明确的三种说法。
  */
 const LOGIN_REQUIRED_PATTERN = /请先登录|立即登录|登录后(?:查看|领取|使用)/;
-const COUPON_PAGE_HINT_PATTERN = /优惠券|满\s*\d+\s*减|折扣券|暂无优惠券|领券/;
 
 const VERIFY_STOP_MESSAGE = '检测到拼多多安全验证，已停止自动操作，请在浏览器中手动完成验证';
 
@@ -370,6 +421,44 @@ export function findBrowserExecutable(
     if (exists(candidate)) return candidate;
   }
   throw new BrowserExecutableNotFoundError();
+}
+
+// ---------------------------------------------------------------------------
+// 活动入口 URL 安全校验（云端动态清单 / 固定入口共用）
+// ---------------------------------------------------------------------------
+
+function activityUrlPath(raw: string): string | null {
+  try {
+    return new URL(raw).pathname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/** URL 是否命中付费订阅 / 下单 / 收银台黑名单（无法解析的地址一律视为被拦截）。 */
+export function isBlockedActivityUrl(url: string): boolean {
+  if (typeof url !== 'string' || url.trim().length === 0) return true;
+  const pathname = activityUrlPath(url.trim());
+  if (pathname === null) return true;
+  return BLOCKED_ACTIVITY_PATH_FRAGMENTS.some((fragment) => pathname.includes(fragment));
+}
+
+/** 是否为安全的、可覆盖到自动领券入口的免费活动 URL。 */
+export function isSafeDynamicActivityUrl(url: string): boolean {
+  if (typeof url !== 'string' || url.trim().length === 0) return false;
+  let target: URL;
+  try {
+    target = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  if (target.protocol !== 'https:') return false;
+  if (target.username || target.password) return false;
+  if (!SAFE_ACTIVITY_HOSTS.includes(target.hostname.toLowerCase())) return false;
+  const pathname = target.pathname.toLowerCase();
+  if (BLOCKED_ACTIVITY_PATH_FRAGMENTS.some((fragment) => pathname.includes(fragment))) return false;
+  if (GUIDANCE_ACTIVITY_PATH_FRAGMENTS.some((fragment) => pathname.includes(fragment))) return false;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,6 +1331,11 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   /** P0-1：并发调用 ensureBrowser 时只允许一次真实启动。 */
   private launchingPromise: Promise<{ browser: DesktopBrowser; page: DesktopPage }> | null = null;
   private lastNotification: LocalNotification | null = null;
+  /**
+   * 云端动态免费活动清单注入的入口覆盖（仅免费入口，且每个 URL 都通过
+   * `isSafeDynamicActivityUrl` 校验）。绝不允许覆盖付费 `monthly_card`。
+   */
+  private entryUrlOverrides: Partial<Record<ClaimEntry, string>> = {};
 
   constructor(options: DesktopChromiumAdapterOptions = {}) {
     this.options = options;
@@ -1532,6 +1626,66 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   }
 
   // ---- 页面读取辅助 ----
+
+  /**
+   * 注入云端动态免费活动清单（热更新入口 URL，免发新版客户端）。
+   *
+   * 只采纳 `isSafeDynamicActivityUrl` 放行的免费入口地址；`monthly_card` 等付费入口
+   * 一律忽略，非法地址静默跳过并保留原入口。
+   */
+  setEntryUrlOverrides(overrides: Partial<Record<ClaimEntry, string>>): void {
+    if (!overrides || typeof overrides !== 'object') return;
+    const next = { ...this.entryUrlOverrides };
+    for (const [entry, url] of Object.entries(overrides)) {
+      if (!isClaimEntry(entry) || entry === 'monthly_card') continue;
+      if (typeof url !== 'string' || !isSafeDynamicActivityUrl(url)) continue;
+      next[entry] = url.trim();
+    }
+    this.entryUrlOverrides = next;
+  }
+
+  /** 解析入口的最终 URL：云端覆盖优先，且任何命中黑名单的地址都直接拒绝导航。 */
+  private resolveEntryUrl(entry: ClaimEntry): string {
+    const override = this.entryUrlOverrides[entry];
+    const target = typeof override === 'string' && override.length > 0 ? override : ENTRY_URLS[entry];
+    if (entry === 'monthly_card' || isBlockedActivityUrl(target)) {
+      // 红线兜底：付费订阅 / 下单 / 收银台页面绝不打开。
+      throw new PageShapeChangedError('已拦截付费 / 下单类活动入口，绝不打开');
+    }
+    return target;
+  }
+
+  /** 入口已下线时拼多多会 302 到 portal.html / offline.html：绝不能当成「今天没券」。 */
+  private assertNotGuidancePage(url: string): void {
+    const pathname = activityUrlPath(typeof url === 'string' ? url : '');
+    if (pathname === null) return;
+    if (GUIDANCE_ACTIVITY_PATH_FRAGMENTS.some((fragment) => pathname.includes(fragment))) {
+      throw new PageShapeChangedError(GUIDANCE_PAGE_MESSAGE);
+    }
+  }
+
+  /**
+   * SPA 水合补等：`domcontentloaded` 后正文过短说明前端还没渲染完。
+   *
+   * 只有真实 Puppeteer 页才带 `waitForTimeout`（离线单测的假页没有该方法），
+   * 所以假页单测完全不受影响。
+   */
+  private async hydrateSpaPageText(page: DesktopPage, initialText: string): Promise<string> {
+    const pageWithWait = page as DesktopPage & { waitForTimeout?: (delay: number) => Promise<unknown> };
+    if (typeof pageWithWait.waitForTimeout !== 'function') return initialText;
+    let text = initialText;
+    for (let attempt = 0; attempt < SPA_HYDRATE_MAX_ATTEMPTS; attempt += 1) {
+      if (text.trim().length >= SPA_MIN_BODY_TEXT_LENGTH) return text;
+      try {
+        await pageWithWait.waitForTimeout(SPA_HYDRATE_WAIT_MS);
+      } catch {
+        return text;
+      }
+      this.assertNotGuidancePage(page.url());
+      text = await this.readBodyText(page);
+    }
+    return text;
+  }
 
   private async readBodyText(page: DesktopPage): Promise<string> {
     const text = await page.evaluate(cardradarReadBodyText);
@@ -1914,12 +2068,17 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
       try {
         this.assertLockAlive();
         const { browser, page } = await this.ensureBrowser();
-        await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        const entryUrl = this.resolveEntryUrl(entry);
+        await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        // 入口失效时拼多多会 302 到 portal.html / offline.html：明确报「已下线」，
+        // 绝不能静默返回空列表让上层误以为「今天没券」。
+        this.assertNotGuidancePage(page.url());
         await this.warmUpSpaPage(page);
+        let bodyText = await this.readBodyText(page);
+        bodyText = await this.hydrateSpaPageText(page, bodyText);
         await this.assertNoVerification(page);
 
         const cookies = await this.readCookies(browser);
-        const bodyText = await this.readBodyText(page);
         if (!this.hasLoginCookie(cookies) || LOGIN_REQUIRED_PATTERN.test(bodyText)) {
           throw new NotLoggedInError();
         }
@@ -1930,8 +2089,11 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         // 每日签到 / 砸金蛋这类免费互动入口，点击前页面上常常没有具体面额：
         // 只要存在通过安全校验的候选按钮，就生成一条 pending_claim 条目去领取，
         // 领完的真实红包由「领后自动同步券包」补齐，绝不因为无面额而整页跳过。
+        let candidates: ClaimCandidate[] = [];
+        if (items.length === 0) {
+          candidates = await this.collectClaimCandidates(page);
+        }
         if (items.length === 0 && (entry === 'checkin_page' || entry === 'egg_smash_page')) {
-          const candidates = await this.collectClaimCandidates(page);
           const safeCandidate = candidates.find(
             (candidate) =>
               candidate.text.trim().length > 0 &&
@@ -1943,8 +2105,11 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
             items = [this.buildInteractionCoupon(entry, safeCandidate.cardText || safeCandidate.text, 'pending_claim')];
           }
         }
-        if (items.length === 0 && raw.length === 0 && !COUPON_PAGE_HINT_PATTERN.test(bodyText)) {
-          throw new PageShapeChangedError('领券入口页未识别到券卡片');
+        if (items.length === 0) {
+          // 只有「完全空白壳」才是页面结构变化；正常渲染但今天暂时没券必须返回空数组，
+          // 绝不能把「今天没新券」误报成崩溃错误。
+          const blankShell = bodyText.trim().length === 0 && raw.length === 0 && candidates.length === 0;
+          if (blankShell) throw new PageShapeChangedError('领券入口页未识别到券卡片');
         }
         return { ok: true, value: items };
       } catch (error) {
@@ -1965,7 +2130,7 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
           };
         }
         const { browser, page } = await this.ensureBrowser();
-        await page.goto(ENTRY_URLS[entry], { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        await page.goto(this.resolveEntryUrl(entry), { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
         await this.warmUpSpaPage(page);
         await this.assertNoVerification(page);
 
@@ -2246,17 +2411,22 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         this.assertLockAlive();
         const { browser, page } = await this.ensureBrowser();
         await page.goto(COUPON_WALLET_URL, { waitUntil: 'domcontentloaded', timeout: this.pageTimeoutMs });
+        this.assertNotGuidancePage(page.url());
+        await this.warmUpSpaPage(page);
         await this.assertNoVerification(page);
 
         const cookies = await this.readCookies(browser);
         if (!this.hasLoginCookie(cookies)) throw new NotLoggedInError();
-        const bodyText = await this.readBodyText(page);
+        let bodyText = await this.readBodyText(page);
+        bodyText = await this.hydrateSpaPageText(page, bodyText);
         if (LOGIN_REQUIRED_PATTERN.test(bodyText)) throw new NotLoggedInError();
 
         const raw = await this.readCouponCards(page);
         await this.assertNoVerification(page);
         const parsed = parseCouponCardsFromText(raw, 'coupon_center', this.now());
-        if (parsed.length === 0 && raw.length === 0 && !COUPON_PAGE_HINT_PATTERN.test(bodyText)) {
+        // 合法空券包（页面已渲染、只是没有可用券）必须返回空列表，不误报错；
+        // 只有完全空白壳才说明页面结构变了。
+        if (parsed.length === 0 && raw.length === 0 && bodyText.trim().length === 0) {
           throw new PageShapeChangedError('券包页未识别到券卡片');
         }
 

@@ -1436,6 +1436,15 @@ body:has(.sheet-layer) .toast {
   line-height: 1.45;
 }
 
+/* 会话行右侧的「去登录」主按钮：紧凑、单行、不挤压左侧状态文案。 */
+.session-action {
+  flex: none;
+  min-height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
 .safety-list {
   display: flex;
   flex-wrap: wrap;
@@ -2294,8 +2303,8 @@ body:has(.sheet-layer) .toast {
    8. 窄屏与动效
    -------------------------------------------------------------------------- */
 
-/* 平板竖屏 / 中等宽屏：内容收在 960px 内，列表与券包变两列，Sheet 变居中模态。 */
-@media (min-width: 720px) {
+/* 平板竖屏 / 中等宽屏（Android 官方 sw600dp 起）：内容收在 960px 内，列表与券包变两列，Sheet 变居中模态。 */
+@media (min-width: 600px) {
   .topbar-inner,
   .app-main-inner,
   .tabbar-inner {

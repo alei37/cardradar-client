@@ -1450,18 +1450,27 @@ function nativeSource(name: string): string {
 test('原生契约：PddCouponActivity 的入口映射与百亿补贴 / 签到 URL 不回退', () => {
   const activity = nativeSource('PddCouponActivity.kt');
   assert.match(activity, /"login" -> "login" to URL_LOGIN/, '传 "login" 必须直达登录页');
-  assert.match(activity, /URL_SUBSIDY = "https:\/\/mobile\.yangkeduo\.com\/brand_subsidy_activity\.html"/);
-  assert.match(activity, /URL_CHECKIN = "https:\/\/mobile\.yangkeduo\.com\/checkin_page\.html"/);
-  assert.match(activity, /URL_COUPON_CENTER = "https:\/\/mobile\.yangkeduo\.com\/coupon_center\.html"/);
+  assert.match(activity, /URL_SUBSIDY = "https:\/\/mobile\.yangkeduo\.com\/brand_activity_subsidy\.html"/);
+  assert.match(
+    activity,
+    /URL_CHECKIN =\s*"https:\/\/mobile\.yangkeduo\.com\/havana_mianfei_packet\.html\?_pdd_fs=1&_pdd_tc=676666&_pdd_sbs=1"/,
+  );
+  assert.match(
+    activity,
+    /URL_COUPON_CENTER =\s*"https:\/\/mobile\.yangkeduo\.com\/psnl_coupon_center\.html\?scene_group=10&source=18"/,
+  );
   assert.match(activity, /URL_LOGIN = "https:\/\/mobile\.yangkeduo\.com\/login\.html"/);
   // 入口映射必须覆盖 "login"，否则会误落后到领券中心。
   assert.match(activity, /"personal_center" -> "login" to URL_LOGIN/);
 });
 
-test('原生契约：砸金蛋入口直达、4 入口巡航与 autoSweep 透传完全对齐', () => {
+test('原生契约：超级满减入口直达、4 入口巡航与 autoSweep 透传完全对齐', () => {
   const activity = nativeSource('PddCouponActivity.kt');
   assert.match(activity, /EXTRA_AUTO_SWEEP = "autoSweep"/);
-  assert.match(activity, /URL_EGG_SMASH = "https:\/\/mobile\.yangkeduo\.com\/egg_smash_page\.html"/);
+  assert.match(
+    activity,
+    /URL_EGG_SMASH =\s*"https:\/\/mobile\.yangkeduo\.com\/attendance\.html\?type=1&id=192070&_pdd_fs=1&_pdd_tc=ffffff&_pdd_sbs=1"/,
+  );
   assert.match(activity, /"egg_smash_page" -> "egg_smash_page" to URL_EGG_SMASH/);
   assert.match(activity, /MAX_SWEEP_PER_PAGE = 12/);
   assert.match(activity, /SWEEP_INTERVAL_MS = 1800L/);
@@ -1484,11 +1493,28 @@ test('原生契约：砸金蛋入口直达、4 入口巡航与 autoSweep 透传�
   const view = readRepoFile('apps/mobile/src/views/CouponsView.tsx');
   assert.match(view, /handleEntry\('brand_subsidy_activity', \{ autoSweep: true \}\)/);
   assert.match(view, /entry: 'egg_smash_page'/);
-  assert.match(view, /label: '砸金蛋红包'/);
+  assert.match(view, /label: '超级满减 \/ 互动红包'/);
   assert.match(view, /openCouponBrowser\(entry, options\)/);
 });
 
-test('平板契约：Manifest 全尺寸可调整，CSS 有 720 / 1024 断点与侧边栏、双栏布局', () => {
+test('原生契约：省钱月卡加入 URL 级硬护栏，现网免费入口全部 HTTPS 白名单', () => {
+  const activity = nativeSource('PddCouponActivity.kt');
+  assert.match(activity, /BLOCKED_PATH_FRAGMENTS = listOf\([\s\S]*?"\/hub_monthly_card"[\s\S]*?\)/);
+  for (const fragment of ['/monthly_card', '/deposit', '/order_checkout', '/pay', '/cashier', '/confirm_order']) {
+    assert.match(activity, new RegExp(`"${fragment}"`), `${fragment} 必须在拦截清单里`);
+  }
+  // 免费入口只允许官方移动端 HTTPS 页面。
+  for (const url of [
+    'https://mobile.yangkeduo.com/brand_activity_subsidy.html',
+    'https://mobile.yangkeduo.com/psnl_coupon_center.html?scene_group=10&source=18',
+    'https://mobile.yangkeduo.com/havana_mianfei_packet.html?_pdd_fs=1&_pdd_tc=676666&_pdd_sbs=1',
+    'https://mobile.yangkeduo.com/attendance.html?type=1&id=192070&_pdd_fs=1&_pdd_tc=ffffff&_pdd_sbs=1',
+  ]) {
+    assert.equal(activity.includes(url), true, `${url} 必须出现在原生入口契约里`);
+  }
+});
+
+test('平板契约：Manifest 全尺寸可调整，CSS 有 600 / 1024 断点与侧边栏、双栏布局', () => {
   const manifest = readRepoFile('apps/mobile/android/app/src/main/AndroidManifest.xml');
   assert.match(manifest, /android:resizeableActivity="true"/);
   assert.match(manifest, /<supports-screens[\s\S]*?android:xlargeScreens="true"/);
@@ -1496,7 +1522,9 @@ test('平板契约：Manifest 全尺寸可调整，CSS 有 720 / 1024 断点与�
   assert.equal(/screenOrientation="portrait"/.test(manifest), false, '平板不能被锁死竖屏');
 
   const css = readRepoFile('apps/mobile/src/styles/mobile.css');
-  assert.match(css, /@media \(min-width: 720px\)/);
+  // Android 官方平板标准是 sw600dp：断点必须对齐 600px，640dp 的小米平板竖屏才能进双列。
+  assert.match(css, /@media \(min-width: 600px\)/);
+  assert.equal(/@media \(min-width: 720px\)/.test(css), false, '平板竖屏断点已下调至 600px，不能残留 720px');
   assert.match(css, /@media \(min-width: 1024px\)/);
   assert.match(css, /\.sidebar \{/);
   assert.match(css, /grid-template-columns: repeat\(auto-fill, minmax\(310px, 1fr\)\)/);
@@ -1514,8 +1542,39 @@ test('平板契约：Manifest 全尺寸可调整，CSS 有 720 / 1024 断点与�
   assert.match(wishlistView, /className="wishlist-layout"/);
 });
 
+test('领券页契约：未登录先引导登录，退出按钮只在已登录时出现', () => {
+  const view = readRepoFile('apps/mobile/src/views/CouponsView.tsx');
+  assert.match(view, /const loggedIn = session\?\.state === 'LOGGED_IN';/);
+
+  // 顶部会话行：未登录时是红色的「去登录」主按钮，不再显示退出图标。
+  assert.match(view, /className="button button-primary session-action"/);
+  assert.match(view, /className="button button-primary session-action"[\s\S]{0,200}?'去登录'/);
+  assert.match(view, /'打开中…' : '去登录'/);
+  assert.match(view, /disabled=\{busyEntry !== null\}[\s\S]{0,120}?onClick=\{\(\) => void handleEntry\('personal_center'\)\}/);
+
+  const sessionRow = view.slice(
+    view.indexOf('className="session-row"'),
+    view.indexOf('className="safety-list"'),
+  );
+  assert.ok(sessionRow.length > 0, '必须能取到顶部会话行代码块');
+  assert.match(sessionRow, /\{native && !loggedIn \? \(/, '未登录分支必须存在');
+  assert.match(sessionRow, /\{native && loggedIn \? \(/, '退出按钮必须挂在 loggedIn 上');
+  assert.equal(/native \? \(/.test(sessionRow), false, '顶部会话行不能无条件渲染退出按钮');
+
+  // 领券入口主按钮：未登录先登录，已登录 / 非原生预览才谈一键巡航。
+  assert.match(view, /'先登录拼多多账号'/);
+  assert.match(view, /登录拼多多后，即可一键依次巡航百亿补贴 → 领券中心 → 每日签到 → 超级满减/);
+  assert.match(view, /void handleEntry\('brand_subsidy_activity', \{ autoSweep: true \}\)/);
+  assert.equal(/砸金蛋/.test(view), false, '文案统一为「超级满减」，不能残留砸金蛋');
+
+  const css = readRepoFile('apps/mobile/src/styles/mobile.css');
+  assert.match(css, /\.session-action \{[\s\S]{0,240}?white-space: nowrap;/);
+  assert.match(css, /\.session-action \{[\s\S]{0,240}?min-height: 36px;/);
+});
+
 test('原生契约：PddCouponActivity 平板横屏左右分栏与 onConfigurationChanged 重建外层', () => {
   const activity = nativeSource('PddCouponActivity.kt');
+  assert.match(activity, /TABLET_MIN_WIDTH_DP = 600/, '平板断点必须对齐 sw600dp');
   assert.match(activity, /screenWidthDp >= TABLET_MIN_WIDTH_DP/);
   assert.match(activity, /Configuration\.ORIENTATION_LANDSCAPE/);
   assert.match(activity, /override fun onConfigurationChanged\(newConfig: Configuration\)/);
@@ -1523,6 +1582,13 @@ test('原生契约：PddCouponActivity 平板横屏左右分栏与 onConfigurati
   assert.match(activity, /buildControlColumn\(\)/);
   assert.match(activity, /LinearLayout\.LayoutParams\(dp\(300\), ViewGroup\.LayoutParams\.MATCH_PARENT\)/);
   assert.match(activity, /dp\(500\)/);
+
+  // 登录页跳走且 Cookie 生效后，只提示一次，避免重复弹 toast 打断操作。
+  assert.match(activity, /private var loginNotified = false/);
+  assert.match(activity, /currentEntry == "login"[\s\S]{0,220}?!loginNotified[\s\S]{0,220}?!url\.contains\("login\.html"\)/);
+  assert.match(activity, /loginNotified = true/);
+  assert.match(activity, /PddWebViewPlugin\.readSession\(\)\.loggedIn/);
+  assert.equal(/砸金蛋/.test(activity.replace(/CARDRADAR_SAFE_PHRASES[^\n]*/, '')), false);
 });
 
 test('原生契约：AndroidManifest 关闭备份并禁止明文流量', () => {

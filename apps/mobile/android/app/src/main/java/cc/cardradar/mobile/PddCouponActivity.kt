@@ -83,14 +83,20 @@ class PddCouponActivity : AppCompatActivity() {
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/126.0.0.0 Mobile Safari/537.36"
 
-        // 仅这几个固定入口，全部是 https://mobile.yangkeduo.com 下的白名单页面。
-        private const val URL_SUBSIDY = "https://mobile.yangkeduo.com/brand_subsidy_activity.html"
-        private const val URL_COUPON_CENTER = "https://mobile.yangkeduo.com/coupon_center.html"
-        private const val URL_CHECKIN = "https://mobile.yangkeduo.com/checkin_page.html"
-        private const val URL_EGG_SMASH = "https://mobile.yangkeduo.com/egg_smash_page.html"
+        // 仅这几个固定入口，全部是 https://mobile.yangkeduo.com 下现网实测存活的免费页面。
+        // 旧占位地址（brand_subsidy_activity.html / coupon_center.html / checkin_page.html /
+        // egg_smash_page.html）会 404 后被 302 到 portal.html，必须使用下面的真实地址。
+        private const val URL_SUBSIDY = "https://mobile.yangkeduo.com/brand_activity_subsidy.html"
+        private const val URL_COUPON_CENTER =
+            "https://mobile.yangkeduo.com/psnl_coupon_center.html?scene_group=10&source=18"
+        private const val URL_CHECKIN =
+            "https://mobile.yangkeduo.com/havana_mianfei_packet.html?_pdd_fs=1&_pdd_tc=676666&_pdd_sbs=1"
+        private const val URL_EGG_SMASH =
+            "https://mobile.yangkeduo.com/attendance.html?type=1&id=192070&_pdd_fs=1&_pdd_tc=ffffff&_pdd_sbs=1"
         private const val URL_LOGIN = "https://mobile.yangkeduo.com/login.html"
 
-        private const val TABLET_MIN_WIDTH_DP = 720
+        // Android 官方平板标准 sw600dp：小米平板等 640dp 竖屏也要立即进入平板布局。
+        private const val TABLET_MIN_WIDTH_DP = 600
         private const val MAX_SWEEP_PER_PAGE = 12
         private const val SWEEP_INTERVAL_MS = 1800L
         private const val POST_CLAIM_WAIT_MS = 900L
@@ -107,8 +113,16 @@ class PddCouponActivity : AppCompatActivity() {
             "alipays://", "alipay://", "weixin://", "wechat://", "pinduoduo://", "intent://", "openapp://",
         )
 
-        /** 支付 / 下单 / 收银台路径：即使是白名单域名也不允许继续导航。 */
-        private val BLOCKED_PATH_FRAGMENTS = listOf("/order_checkout", "/pay", "/cashier", "/confirm_order")
+        /** 支付 / 下单 / 收银台 / 省钱月卡路径：即使是白名单域名也不允许继续导航。 */
+        private val BLOCKED_PATH_FRAGMENTS = listOf(
+            "/hub_monthly_card",
+            "/monthly_card",
+            "/deposit",
+            "/order_checkout",
+            "/pay",
+            "/cashier",
+            "/confirm_order",
+        )
 
         private data class QuickEntry(val id: String, val label: String, val url: String)
 
@@ -117,12 +131,12 @@ class PddCouponActivity : AppCompatActivity() {
             QuickEntry("brand_subsidy_activity", "百亿补贴", URL_SUBSIDY),
             QuickEntry("coupon_center", "领券中心", URL_COUPON_CENTER),
             QuickEntry("checkin_page", "每日签到", URL_CHECKIN),
-            QuickEntry("egg_smash_page", "砸金蛋红包", URL_EGG_SMASH),
+            QuickEntry("egg_smash_page", "超级满减红包", URL_EGG_SMASH),
         )
 
         private val LOGIN_ENTRY = QuickEntry("login", "登录页", URL_LOGIN)
 
-        /** 一键巡航顺序：百亿补贴 → 领券中心 → 每日签到 → 砸金蛋。 */
+        /** 一键巡航顺序：百亿补贴 → 领券中心 → 每日签到 → 超级满减。 */
         private val CRUISE_ENTRIES = listOf(
             "brand_subsidy_activity",
             "coupon_center",
@@ -134,7 +148,7 @@ class PddCouponActivity : AppCompatActivity() {
             "brand_subsidy_activity" -> "百亿补贴活动页"
             "coupon_center" -> "领券中心"
             "checkin_page" -> "每日签到"
-            "egg_smash_page" -> "砸金蛋红包"
+            "egg_smash_page" -> "超级满减红包"
             "login", "personal_center" -> "拼多多登录页"
             "monthly_card" -> "省钱月卡"
             else -> "领券中心"
@@ -463,6 +477,7 @@ class PddCouponActivity : AppCompatActivity() {
     private var autoSweepRequested = false
     private var autoSweepStarted = false
     private var runGeneration = 0
+    private var loginNotified = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -916,6 +931,17 @@ class PddCouponActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
+                // 登录页跳走且本机 Cookie 已生效时，给一次明确的登录成功反馈（只提示一次）。
+                if (
+                    currentEntry == "login" &&
+                    !loginNotified &&
+                    !url.contains("login.html") &&
+                    PddWebViewPlugin.readSession().loggedIn
+                ) {
+                    loginNotified = true
+                    appendProgress("已登录拼多多！可直接点「一键巡航 4 入口」或「完成并返回」")
+                    toast("已登录拼多多，可开始领券或返回应用")
+                }
                 if (needVerify) return
                 evaluateScript(buildVerifyCheckScript()) { raw ->
                     val detect = parseJsonObject(raw)
@@ -1207,7 +1233,7 @@ class PddCouponActivity : AppCompatActivity() {
         awaitingCruisePage = false
         val token = ++runGeneration
         updateBusyUi()
-        appendProgress("开始 4 入口安全巡航：百亿补贴 → 领券中心 → 每日签到 → 砸金蛋")
+        appendProgress("开始 4 入口安全巡航：百亿补贴 → 领券中心 → 每日签到 → 超级满减")
         val firstEntry = CRUISE_ENTRIES[0]
         val currentUrl = webView.url ?: ""
         if (currentEntry == firstEntry && currentUrl.startsWith(resolveEntry(firstEntry).second)) {

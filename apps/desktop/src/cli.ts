@@ -12,12 +12,14 @@
  *   pnpm desktop --version
  */
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { type SnapshotImportResult } from '@cardradar/local-db';
+import { isNewerVersion } from '@cardradar/shared';
 import { forceKillDesktopBrowsers } from './pdd-browser-adapter.js';
 import {
   createDesktopRuntime,
@@ -64,6 +66,143 @@ function readVersion(): string {
     return pkg.version ?? '0.1.0';
   } catch {
     return '0.1.0';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 运行态文件（runtime.json）：单实例唤醒与跨版本平滑接管的事实来源
+// ---------------------------------------------------------------------------
+
+/**
+ * 后台实例的运行态快照。
+ *
+ * 只落在 `<dataDir>/runtime.json`（0600），含本机一次性 Bearer Token；
+ * 新进程据此唤醒同版本窗口，或请求旧版本优雅退出后再接管。
+ */
+export interface RuntimeState {
+  pid: number;
+  port: number;
+  version: string;
+  authToken: string;
+  workbenchUrl: string;
+  startedAt: string;
+}
+
+/** `<dataDir>/runtime.json` 的绝对路径。 */
+export function runtimeStatePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), 'runtime.json');
+}
+
+function isRuntimeStateRecord(value: unknown): value is RuntimeState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.pid === 'number' &&
+    Number.isInteger(record.pid) &&
+    record.pid > 0 &&
+    typeof record.port === 'number' &&
+    Number.isInteger(record.port) &&
+    record.port > 0 &&
+    record.port <= 65_535 &&
+    typeof record.version === 'string' &&
+    record.version.trim() !== '' &&
+    typeof record.authToken === 'string' &&
+    record.authToken.trim() !== '' &&
+    typeof record.workbenchUrl === 'string' &&
+    record.workbenchUrl.trim() !== '' &&
+    typeof record.startedAt === 'string' &&
+    record.startedAt.trim() !== ''
+  );
+}
+
+/**
+ * 读取运行态文件。
+ *
+ * 文件缺失、JSON 损坏或字段不全一律返回 `null`（绝不抛错），
+ * 这样每次启动都能安全地继续做单实例协商。
+ */
+export function readRuntimeState(dataDir: string): RuntimeState | null {
+  try {
+    const raw = fs.readFileSync(runtimeStatePath(dataDir), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRuntimeStateRecord(parsed)) return null;
+    return {
+      pid: parsed.pid,
+      port: parsed.port,
+      version: parsed.version,
+      authToken: parsed.authToken,
+      workbenchUrl: parsed.workbenchUrl,
+      startedAt: parsed.startedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 原子写入运行态文件：目录 0700，临时文件 chmod 0600 后 rename。 */
+export function writeRuntimeState(dataDir: string, state: RuntimeState): void {
+  const dir = path.resolve(dataDir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Windows 上 chmod 语义有限；在 POSIX 平台确保数据目录始终为 0700。
+  }
+  const filePath = path.join(dir, 'runtime.json');
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(tmp, 0o600);
+  } catch {
+    // 同上：Windows 无法精确表达 POSIX 权限位。
+  }
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * 删除运行态文件，但**仅当**文件内 pid === `expectedPid`。
+ *
+ * 避免旧进程退出时误删刚接管的新实例写下的 runtime.json。
+ */
+export function removeRuntimeState(dataDir: string, expectedPid: number): void {
+  const state = readRuntimeState(dataDir);
+  if (!state || state.pid !== expectedPid) return;
+  try {
+    fs.rmSync(runtimeStatePath(dataDir), { force: true });
+  } catch {
+    // 删除失败不影响关停流程：下一次启动会按过期运行态清理。
+  }
+}
+
+/** `<dataDir>/last-error.log` 的绝对路径（Terminal=false 桌面快捷方式看不到 stderr）。 */
+export function desktopErrorLogPath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), 'last-error.log');
+}
+
+/** 脱敏：本机 Token 与 Bearer 凭证绝不落进日志。 */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/#token=[^\s"'&]+/gi, '#token=[REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+}
+
+/** 把致命错误追加到 `<dataDir>/last-error.log`（0600）；本身绝不抛错。 */
+export function appendDesktopErrorLog(dataDir: string, message: string): void {
+  try {
+    const dir = path.resolve(dataDir);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const filePath = desktopErrorLogPath(dir);
+    fs.appendFileSync(filePath, `[${new Date().toISOString()}] ${redactSecrets(message).trim()}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // Windows 上 chmod 语义有限。
+    }
+  } catch {
+    // 日志写入失败绝不影响主流程。
   }
 }
 
@@ -364,6 +503,223 @@ export function openBrowser(url: string, options: OpenBrowserOptions = {}): void
   openDefaultBrowser(url, platform);
 }
 
+// ---------------------------------------------------------------------------
+// 单实例协商：后台已有实例时绝不硬撞 profile.lock / EADDRINUSE
+// ---------------------------------------------------------------------------
+
+export interface HandleExistingInstanceOptions {
+  dataDir: string;
+  /** 当前进程的版本（与 `runtime.json` 里的旧实例版本比对）。 */
+  currentVersion: string;
+  /** 接管成功后是否唤醒现有工作台窗口，默认 true。 */
+  open?: boolean;
+  isPidAlive?: (pid: number) => boolean;
+  fetchImpl?: typeof fetch;
+  signalPid?: (pid: number, signal: NodeJS.Signals) => void;
+  sleep?: (ms: number) => Promise<void>;
+  openUrl?: (url: string) => void;
+  platform?: NodeJS.Platform;
+  /** 等待旧进程退出的最长毫秒数，默认 6000。 */
+  timeoutMs?: number;
+}
+
+/** 协商结果：唤醒现有窗口 / 已平滑接管 / 被占用 / 无冲突。 */
+export type ExistingInstanceOutcome =
+  | { action: 'handed_off'; url: string; pid: number }
+  | { action: 'replaced'; oldPid: number; oldVersion: string }
+  | { action: 'blocked'; reason: string }
+  | { action: 'start_fresh' };
+
+const DEFAULT_EXISTING_INSTANCE_TIMEOUT_MS = 6_000;
+/** 本机探测 / 关停请求的单次超时：后台进程正常时应在毫秒级返回。 */
+const LOCAL_INSTANCE_PROBE_TIMEOUT_MS = 1_500;
+const LEGACY_LOCK_BLOCKED_MESSAGE = '检测到旧版 CardRadar 进程仍在后台运行，请先结束旧进程后重试';
+
+/** 进程存活判定：`EPERM` 表示进程存在但无权发信号，依然算存活。 */
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * 读取旧版（v0.1.0–v0.1.3，尚未写 runtime.json）留下的 `profile.lock` 持有者 pid。
+ *
+ * 只读不写：真正释放锁由旧进程收到信号后的关停流程负责。
+ */
+function readLegacyLockPid(dataDir: string): number | null {
+  try {
+    const raw = fs.readFileSync(path.join(path.resolve(dataDir), 'profile.lock'), 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    const pid = parsed.pid;
+    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 探测旧实例的 `GET /api/local/status` 是否健康（200 即视为可接管 / 可唤醒）。 */
+async function probeExistingInstance(fetchImpl: typeof fetch, state: RuntimeState): Promise<boolean> {
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${state.port}/api/local/status`, {
+      method: 'GET',
+      headers: { accept: 'application/json', authorization: `Bearer ${state.authToken}` },
+      signal: AbortSignal.timeout(LOCAL_INSTANCE_PROBE_TIMEOUT_MS),
+    });
+    const healthy = response.status === 200;
+    try {
+      await response.body?.cancel();
+    } catch {
+      // 丢弃响应体失败不影响健康判定。
+    }
+    return healthy;
+  } catch {
+    return false;
+  }
+}
+
+/** 请求旧实例优雅关停（`POST /api/local/shutdown`）；失败返回 false 交给信号兜底。 */
+async function requestExistingShutdown(fetchImpl: typeof fetch, state: RuntimeState): Promise<boolean> {
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${state.port}/api/local/shutdown`, {
+      method: 'POST',
+      headers: { accept: 'application/json', authorization: `Bearer ${state.authToken}` },
+      signal: AbortSignal.timeout(LOCAL_INSTANCE_PROBE_TIMEOUT_MS),
+    });
+    const accepted = response.status === 202 || response.status === 200;
+    try {
+      await response.body?.cancel();
+    } catch {
+      // 旧实例可能已开始关停并断开连接，忽略即可。
+    }
+    return accepted;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 单实例协商（纯离线可测）。
+ *
+ * 顺序：
+ * 1. `runtime.json` 指向的进程存活且本机服务健康、版本不旧于当前版本 → 唤醒现有工作台窗口
+ *    （绝不杀现有实例）；
+ * 2. 当前版本严格更新（覆盖安装）→ 请求旧实例 `/api/local/shutdown` 优雅退出，POSIX 下
+ *    请求失败再回退 `SIGTERM`，等待退出后接管；
+ * 3. 没有有效 `runtime.json` 时，检查旧版遗留的 `profile.lock` 持有者：POSIX 下发送
+ *    `SIGTERM` 等其释放锁；Windows 或超时未退出则提示用户手动结束；
+ * 4. 无冲突 → 直接启动。
+ */
+export async function handleExistingInstance(
+  options: HandleExistingInstanceOptions,
+): Promise<ExistingInstanceOutcome> {
+  const dataDir = path.resolve(options.dataDir);
+  const currentVersion = options.currentVersion;
+  const shouldOpen = options.open !== false;
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const signalPid =
+    options.signalPid ??
+    ((pid: number, signal: NodeJS.Signals) => {
+      process.kill(pid, signal);
+    });
+  const sleep =
+    options.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      }));
+  const openUrl =
+    options.openUrl ??
+    ((url: string) => {
+      openBrowser(url);
+    });
+  const platform = options.platform ?? process.platform;
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && options.timeoutMs >= 0
+      ? Math.floor(options.timeoutMs)
+      : DEFAULT_EXISTING_INSTANCE_TIMEOUT_MS;
+
+  const waitForExit = async (pid: number): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (!isPidAlive(pid)) return true;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      await sleep(Math.min(150, remaining));
+    }
+  };
+
+  const state = readRuntimeState(dataDir);
+  if (state) {
+    if (state.pid === process.pid || !isPidAlive(state.pid)) {
+      // 过期运行态（上次异常退出 / pid 已消失）：清理后继续判断是否有冲突实例。
+      removeRuntimeState(dataDir, state.pid);
+    } else {
+      const healthy = await probeExistingInstance(fetchImpl, state);
+      if (healthy && !isNewerVersion(currentVersion, state.version)) {
+        // 同版本（或本机版本更旧）重复启动：只唤醒已有窗口，绝不杀现有实例。
+        if (shouldOpen) {
+          try {
+            openUrl(state.workbenchUrl);
+          } catch {
+            // 唤醒失败不能阻断：用户仍可手动打开该地址。
+          }
+        }
+        return { action: 'handed_off', url: state.workbenchUrl, pid: state.pid };
+      }
+
+      if (isNewerVersion(currentVersion, state.version)) {
+        // 覆盖安装了更新版本：先请求优雅关停，让旧进程释放端口 / SQLite / Chromium / 锁。
+        const accepted = await requestExistingShutdown(fetchImpl, state);
+        if (!accepted && platform !== 'win32') {
+          try {
+            signalPid(state.pid, 'SIGTERM');
+          } catch {
+            // 进程可能刚好已退出，继续轮询即可。
+          }
+        }
+        if (await waitForExit(state.pid)) {
+          removeRuntimeState(dataDir, state.pid);
+          return { action: 'replaced', oldPid: state.pid, oldVersion: state.version };
+        }
+        return {
+          action: 'blocked',
+          reason: `旧版 CardRadar 后台进程（pid ${state.pid}）在 ${timeoutMs}ms 内未退出，请先结束该进程后重试`,
+        };
+      }
+
+      // 进程存活但本机服务无响应（关停中 / 卡死）：既不能唤醒也不能抢锁。
+      return {
+        action: 'blocked',
+        reason: `CardRadar 后台进程（pid ${state.pid}）仍在运行但本机服务无响应，请稍后重试或先结束该进程`,
+      };
+    }
+  }
+
+  // 旧版（v0.1.0–v0.1.3）不写 runtime.json：只能从 profile.lock 判断是否已有实例。
+  const lockPid = readLegacyLockPid(dataDir);
+  if (lockPid != null && lockPid !== process.pid && isPidAlive(lockPid)) {
+    if (platform !== 'win32') {
+      try {
+        signalPid(lockPid, 'SIGTERM');
+      } catch {
+        // 旧进程可能刚好已退出，继续轮询即可。
+      }
+      if (await waitForExit(lockPid)) {
+        return { action: 'replaced', oldPid: lockPid, oldVersion: 'legacy' };
+      }
+    }
+    return { action: 'blocked', reason: LEGACY_LOCK_BLOCKED_MESSAGE };
+  }
+
+  return { action: 'start_fresh' };
+}
+
 function isCliEntrypoint(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -375,6 +731,13 @@ function isCliEntrypoint(): boolean {
 }
 
 const args = parseArgs(process.argv.slice(2));
+
+/**
+ * 当前进程使用的数据目录（`main()` 解析参数后写入）。
+ *
+ * 供 `main().catch` 这类「数据目录已解析但进程即将退出」的场景写 `last-error.log`。
+ */
+let activeDataDir: string | null = null;
 
 if (isCliEntrypoint()) {
   if (args.help) {
@@ -412,7 +775,41 @@ async function main(): Promise<void> {
   // 一键更新后的平滑重启：沿用同一个本机 Token，已打开的工作台页面无需重新输入。
   const restartToken = readRestartToken();
   let restartHandler: (() => Promise<void>) | null = null;
+  let shutdownHandler: (() => Promise<void>) | null = null;
   let shuttingDown = false;
+  const currentVersion = readVersion();
+  activeDataDir = dataDir;
+
+  /**
+   * 单实例协商：必须在抢 `profile.lock` / 监听端口**之前**完成。
+   *
+   * - 后台已有同版本实例 → 唤醒工作台窗口后退出；
+   * - 覆盖安装了更新版本 → 请求旧进程优雅关停并等待其释放端口 / 锁后接管；
+   * - 被无法自动接管的旧进程占用 → 写入 last-error.log 后退出（快捷方式下也能排错）。
+   */
+  try {
+    const outcome = await handleExistingInstance({
+      dataDir,
+      currentVersion,
+      open: true,
+      openUrl: (url) => openBrowser(url, { plainBrowser: args.browser === true }),
+    });
+    if (outcome.action === 'handed_off') {
+      console.log('CardRadar 已在后台运行，已为你重新打开工作台窗口');
+      process.exit(0);
+    }
+    if (outcome.action === 'replaced') {
+      console.log('已平滑结束旧版后台进程，正在启动新版本…');
+    } else if (outcome.action === 'blocked') {
+      console.error(`[desktop] ${outcome.reason}`);
+      appendDesktopErrorLog(dataDir, `启动被后台实例阻止：${outcome.reason}`);
+      process.exit(1);
+    }
+  } catch (error) {
+    console.warn(
+      `[desktop] 后台实例探测失败，继续正常启动：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 
   // 后台价格提醒：默认每 15 分钟检查一次（测试/库调用默认关闭）。
   const runtime = createDesktopRuntime({
@@ -420,11 +817,14 @@ async function main(): Promise<void> {
     cloudApiBase,
     alertIntervalMs: 15 * 60_000,
     appRoot: resolveAppRoot(resolveCurrentEntry()),
-    currentVersion: readVersion(),
+    currentVersion,
     ...(typeof args['update-url'] === 'string' ? { updateManifestUrl: args['update-url'] } : {}),
     autoCheckUpdates: args['no-update-check'] !== true,
     onRequestRestart: () => {
       void restartHandler?.();
+    },
+    onRequestShutdown: () => {
+      void shutdownHandler?.();
     },
     ...(restartToken ? { authToken: restartToken } : {}),
   });
@@ -530,6 +930,23 @@ async function main(): Promise<void> {
     (info) => {
       const baseUrl = `http://127.0.0.1:${info.port}`;
       const workbenchUrl = `${baseUrl}/workbench#token=${runtime.authToken}`;
+      // 运行态文件：下一个实例据此唤醒工作台或请求本进程优雅退出（覆盖安装平滑接管）。
+      try {
+        writeRuntimeState(dataDir, {
+          pid: process.pid,
+          port: info.port,
+          version: currentVersion,
+          authToken: runtime.authToken,
+          workbenchUrl,
+          startedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        console.warn(
+          `[desktop] 运行态文件写入失败，单实例唤醒可能不可用：${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
       console.log('');
       console.log('==============================================================');
       console.log('  CardRadar 本地桌面端已启动（严格只监听 127.0.0.1）');
@@ -544,11 +961,13 @@ async function main(): Promise<void> {
   );
 
   server.on('error', (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EADDRINUSE') {
-      console.error(`[desktop] 端口 ${port} 已被占用，请使用 --port 指定其他端口后重试。`);
-    } else {
-      console.error(`[desktop] 本地服务启动失败：${error.message}`);
-    }
+    const message =
+      error.code === 'EADDRINUSE'
+        ? `端口 ${port} 已被占用，请使用 --port 指定其他端口后重试。`
+        : `本地服务启动失败：${error.message}`;
+    console.error(`[desktop] ${message}`);
+    // Terminal=false 的桌面快捷方式看不到 stderr，落盘一份脱敏日志便于排错。
+    appendDesktopErrorLog(dataDir, message);
     runtime.stopScheduler();
     void runtime.close().finally(() => process.exit(1));
   });
@@ -580,9 +999,12 @@ async function main(): Promise<void> {
     } finally {
       clearTimeout(fallbackTimer);
       forceKillDesktopBrowsers();
+      // 退出前释放运行态文件（仅当仍属于本进程，避免误删新接管实例的文件）。
+      removeRuntimeState(dataDir, process.pid);
     }
     process.exit(0);
   };
+  shutdownHandler = shutdown;
 
   /**
    * 平滑自重启（一键更新后调用）。
@@ -609,6 +1031,8 @@ async function main(): Promise<void> {
     } finally {
       clearTimeout(fallbackTimer);
       forceKillDesktopBrowsers();
+      // 先释放运行态文件再拉起新版本：否则新进程会误认本进程「同版本存活」而直接唤醒退出。
+      removeRuntimeState(dataDir, process.pid);
     }
     try {
       const fallbackEntry = resolveCliEntry();
@@ -656,7 +1080,10 @@ async function main(): Promise<void> {
 
 if (isCliEntrypoint()) {
   main().catch((error) => {
-    console.error('[desktop] 启动失败：', error instanceof Error ? error.message : error);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error('[desktop] 启动失败：', message);
+    // Terminal=false 的桌面快捷方式看不到 stderr：脱敏后落盘一份致命错误日志。
+    if (activeDataDir) appendDesktopErrorLog(activeDataDir, `启动失败：${message}`);
     forceKillDesktopBrowsers();
     process.exit(1);
   });

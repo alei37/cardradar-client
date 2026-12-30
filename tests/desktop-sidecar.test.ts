@@ -24,7 +24,16 @@ import {
   type EnrichedCollectionEntry,
 } from '../apps/desktop/src/sidecar.ts';
 import { ClientUpdater } from '../apps/desktop/src/updater.ts';
-import { resolveAppRoot } from '../apps/desktop/src/cli.ts';
+import {
+  appendDesktopErrorLog,
+  desktopErrorLogPath,
+  handleExistingInstance,
+  readRuntimeState,
+  removeRuntimeState,
+  resolveAppRoot,
+  writeRuntimeState,
+  type RuntimeState,
+} from '../apps/desktop/src/cli.ts';
 import {
   DesktopChromiumAdapter,
   type DesktopBrowser,
@@ -47,6 +56,39 @@ function jsonResponse(body: unknown, headers: Record<string, string> = {}): Resp
     status: 200,
     headers: { 'content-type': 'application/json', ...headers },
   });
+}
+
+/** 运行态文件测例的默认快照（可覆盖任意字段）。 */
+function runtimeStateFixture(overrides: Partial<RuntimeState> = {}): RuntimeState {
+  return {
+    pid: 5000,
+    port: 18787,
+    version: '0.1.3',
+    authToken: 'tok-runtime-fixture',
+    workbenchUrl: 'http://127.0.0.1:18787/workbench#token=tok-runtime-fixture',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+/**
+ * `handleExistingInstance` 的离线 fetch 替身：记录每次调用的 URL / 方法 / 鉴权头，
+ * 由调用方决定返回什么，全程不触网。
+ */
+function recordingFetch(
+  handler: (url: string, init: RequestInit | undefined) => Response | Promise<Response>,
+): { fetchImpl: typeof fetch; calls: Array<{ url: string; method: string; authorization: string | null }> } {
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push({
+      url,
+      method: init?.method ?? 'GET',
+      authorization: new Headers(init?.headers).get('authorization'),
+    });
+    return handler(url, init);
+  }) as unknown as typeof fetch;
+  return { fetchImpl, calls };
 }
 
 function insertTestGame(
@@ -145,6 +187,10 @@ class MemoryPddAdapter implements PddCoreAdapter {
   readonly entryReads: ClaimEntry[] = [];
   readonly notifications: LocalNotification[] = [];
   readonly entryCoupons: Partial<Record<ClaimEntry, CouponItem[]>> = {};
+  /** 模拟单个入口临时改版 / 下线：只让该入口返回 PAGE_SHAPE_CHANGED。 */
+  readonly pageShapeChangedEntries = new Set<ClaimEntry>();
+  /** 云端动态清单注入的入口覆盖（记录最后一次注入，供断言）。 */
+  readonly overrideCalls: Array<Partial<Record<ClaimEntry, string>>> = [];
   wallet: UserCouponWallet = memoryWallet('pdd***88', []);
   needVerifyNextClaim = false;
   walletNeedVerify = false;
@@ -190,10 +236,20 @@ class MemoryPddAdapter implements PddCoreAdapter {
 
   async readCouponEntry(entry: ClaimEntry): Promise<AdapterResult<CouponItem[]>> {
     this.entryReads.push(entry);
+    if (this.pageShapeChangedEntries.has(entry)) {
+      return {
+        ok: false,
+        error: { code: 'PAGE_SHAPE_CHANGED', message: `${entry} 活动页已改版`, retryable: true },
+      };
+    }
     return {
       ok: true,
       value: (this.entryCoupons[entry] ?? []).map((item) => ({ ...item })),
     };
+  }
+
+  setEntryUrlOverrides(overrides: Partial<Record<ClaimEntry, string>>): void {
+    this.overrideCalls.push({ ...overrides });
   }
 
   async claimCoupon(entry: ClaimEntry, couponId: string): Promise<AdapterResult<CouponClaimResult>> {
@@ -2547,6 +2603,137 @@ test('desktop claim/run accepts the four free entries and rejects the paid month
   }
 });
 
+test('desktop claim/run 单入口 PAGE_SHAPE_CHANGED 不阻断后续入口并透传 warnings', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  // 百亿补贴入口临时改版：绝不能因此放弃后面还能领的领券中心。
+  adapter.pageShapeChangedEntries.add('brand_subsidy_activity');
+  adapter.entryCoupons.coupon_center = [
+    memoryCoupon('warn-claim-1', 10, { status: 'pending_claim' }),
+  ];
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-entry-warning',
+    pddAdapter: adapter,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+    fetchImpl: (async () => jsonResponse({ activities: [] })) as typeof fetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-entry-warning',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  try {
+    const res = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['brand_subsidy_activity', 'coupon_center'] }),
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      warnings?: string[];
+      summary: { claimed: number; executed: number };
+    };
+    assert.equal(json.ok, true);
+    assert.deepEqual(adapter.entryReads, ['brand_subsidy_activity', 'coupon_center']);
+    assert.equal(json.warnings?.length, 1);
+    assert.match(json.warnings?.[0] ?? '', /百亿补贴活动页/);
+    assert.match(json.warnings?.[0] ?? '', /改版/);
+    assert.equal(json.summary.claimed, 1, '后续入口仍要正常领取');
+    assert.deepEqual(adapter.claimCalls, [{ entry: 'coupon_center', couponId: 'warn-claim-1' }]);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop claim/run 运行前拉取云端免费活动清单并注入入口覆盖（失败静默跳过）', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  const calls: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    calls.push(String(input));
+    return jsonResponse({
+      activities: [
+        {
+          entry: 'brand_subsidy_activity',
+          url: 'https://mobile.yangkeduo.com/brand_activity_subsidy.html?from=cloud',
+        },
+        // 付费月卡绝不允许进入自动领券入口。
+        { entry: 'monthly_card', url: 'https://mobile.yangkeduo.com/hub_monthly_card.html' },
+      ],
+    });
+  }) as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-cloud-activities',
+    pddAdapter: adapter,
+    cloudApiBase: 'https://cloud.example.com',
+    fetchImpl,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-cloud-activities',
+    'content-type': 'application/json',
+  };
+  const baseUrl = 'http://127.0.0.1:18787';
+  try {
+    const res = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['brand_subsidy_activity'] }),
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { ok: boolean; warnings?: string[] };
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.warnings, []);
+    assert.deepEqual(calls, ['https://cloud.example.com/api/coupon-activities']);
+    assert.equal(adapter.overrideCalls.length, 1);
+    assert.equal(
+      adapter.overrideCalls[0]?.brand_subsidy_activity,
+      'https://mobile.yangkeduo.com/brand_activity_subsidy.html?from=cloud',
+    );
+    assert.equal(adapter.overrideCalls[0]?.monthly_card, undefined, '付费月卡入口绝不注入');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 云端不可达 / 超时：领券必须照常进行，且不产生任何入口覆盖。
+  const offlineDir = tmpDir();
+  const offlineAdapter = new MemoryPddAdapter();
+  const offlineRuntime = createDesktopRuntime({
+    dataDir: offlineDir,
+    dbPath: path.join(offlineDir, 'local.db'),
+    authToken: 'tok-cloud-offline',
+    pddAdapter: offlineAdapter,
+    cloudApiBase: 'https://cloud.example.com',
+    fetchImpl: (async () => {
+      throw new Error('network down');
+    }) as typeof fetch,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  try {
+    const res = await offlineRuntime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers: { ...headers, authorization: 'Bearer tok-cloud-offline' },
+      body: JSON.stringify({ entries: ['brand_subsidy_activity'] }),
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { ok: boolean };
+    assert.equal(json.ok, true, '云端活动清单拉取失败绝不能阻断领券');
+    assert.equal(offlineAdapter.overrideCalls.length, 0);
+  } finally {
+    await offlineRuntime.close();
+    fs.rmSync(offlineDir, { recursive: true, force: true });
+  }
+});
+
 test('desktop claim/run 领后自动回读券包，把签到 / 砸金蛋红包合并进 wallet.json (P1)', async () => {
   const dir = tmpDir();
   const adapter = new MemoryPddAdapter();
@@ -4171,6 +4358,333 @@ test('desktop media proxy caches covers on local disk and refuses traversal / no
     assert.equal(fs.existsSync(path.join(dir, 'media-cache', 'evil.webp')), false);
   } finally {
     await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop local shutdown requires the local token, replies 202 first and exposes the version', async () => {
+  const dir = tmpDir();
+  let shutdownCalls = 0;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-shutdown',
+    currentVersion: '0.1.3',
+    onRequestShutdown: () => {
+      shutdownCalls += 1;
+    },
+  });
+  const endpoint = 'http://127.0.0.1:18787/api/local/shutdown';
+  const hostHeader = { host: '127.0.0.1:18787' };
+  try {
+    const noAuth = await runtime.app.request(endpoint, { method: 'POST', headers: hostHeader });
+    assert.equal(noAuth.status, 401, '无 Token 必须 401');
+    assert.equal(shutdownCalls, 0);
+
+    const crossSite = await runtime.app.request(endpoint, {
+      method: 'POST',
+      headers: {
+        ...hostHeader,
+        origin: 'https://evil.example.com',
+        authorization: 'Bearer tok-shutdown',
+      },
+    });
+    assert.equal(crossSite.status, 403);
+    assert.equal(shutdownCalls, 0);
+
+    const accepted = await runtime.app.request(endpoint, {
+      method: 'POST',
+      headers: { ...hostHeader, authorization: 'Bearer tok-shutdown' },
+    });
+    assert.equal(accepted.status, 202);
+    assert.deepEqual(await accepted.json(), { ok: true, shuttingDown: true });
+    // 必须先把 202 写回调用方，再延时触发关停（否则新进程拿不到响应）。
+    assert.equal(shutdownCalls, 0, '响应返回前不得触发关停');
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.equal(shutdownCalls, 1, 'POST /api/local/shutdown 必须触发一次优雅关停回调');
+
+    const status = await runtime.app.request('http://127.0.0.1:18787/api/local/status', {
+      headers: { ...hostHeader, authorization: 'Bearer tok-shutdown' },
+    });
+    assert.equal(status.status, 200);
+    const body = (await status.json()) as {
+      mode: string;
+      version: string;
+      guardrails: { paymentFree: boolean };
+    };
+    assert.equal(body.mode, 'desktop');
+    assert.equal(body.version, '0.1.3', '/api/local/status 必须带上当前版本');
+    // 原有字段保持完全兼容。
+    assert.equal(body.guardrails.paymentFree, true);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop runtime state file is owner-only, atomic and pid-guarded on removal', () => {
+  const workspace = tmpDir();
+  const dataDir = path.join(workspace, 'data');
+  const state = runtimeStateFixture({ pid: 4321, port: 19010 });
+  const runtimeFile = path.join(dataDir, 'runtime.json');
+  try {
+    assert.equal(readRuntimeState(dataDir), null, '文件不存在时返回 null');
+
+    writeRuntimeState(dataDir, state);
+    assert.deepEqual(readRuntimeState(dataDir), state);
+    assert.deepEqual(fs.readdirSync(dataDir), ['runtime.json'], '原子写不得留下 tmp 残片');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(runtimeFile).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(dataDir).mode & 0o777, 0o700);
+    }
+
+    // pid 不匹配：绝不误删新接管实例刚写下的运行态文件。
+    removeRuntimeState(dataDir, state.pid + 1);
+    assert.deepEqual(readRuntimeState(dataDir), state);
+    removeRuntimeState(dataDir, state.pid);
+    assert.equal(readRuntimeState(dataDir), null);
+
+    // JSON 损坏 / 字段缺失：一律返回 null，绝不抛错。
+    fs.writeFileSync(runtimeFile, '{"pid":4321,');
+    assert.equal(readRuntimeState(dataDir), null);
+    fs.writeFileSync(runtimeFile, JSON.stringify({ pid: 4321, port: 19010 }));
+    assert.equal(readRuntimeState(dataDir), null);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('desktop fatal error log redacts tokens and stays owner-only', () => {
+  const workspace = tmpDir();
+  const dataDir = path.join(workspace, 'data');
+  try {
+    appendDesktopErrorLog(
+      dataDir,
+      '启动失败：http://127.0.0.1:18787/workbench#token=abcdef0123456789 Bearer deadbeefcafe',
+    );
+    const content = fs.readFileSync(desktopErrorLogPath(dataDir), 'utf8');
+    assert.equal(content.includes('abcdef0123456789'), false, 'URL fragment Token 必须脱敏');
+    assert.equal(content.includes('deadbeefcafe'), false, 'Bearer 凭证必须脱敏');
+    assert.match(content, /#token=\[REDACTED\]/);
+    assert.match(content, /Bearer \[REDACTED\]/);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(desktopErrorLogPath(dataDir)).mode & 0o777, 0o600);
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('handleExistingInstance hands off to the live workbench of the same version without killing it', async () => {
+  const dir = tmpDir();
+  const state = runtimeStateFixture({ pid: 5001, port: 19001 });
+  writeRuntimeState(dir, state);
+  const opened: string[] = [];
+  const signalled: Array<[number, NodeJS.Signals]> = [];
+  const { fetchImpl, calls } = recordingFetch((url) => {
+    assert.equal(url, 'http://127.0.0.1:19001/api/local/status');
+    return jsonResponse({ mode: 'desktop', version: '0.1.3' });
+  });
+  try {
+    const outcome = await handleExistingInstance({
+      dataDir: dir,
+      currentVersion: '0.1.3',
+      open: true,
+      isPidAlive: () => true,
+      fetchImpl,
+      signalPid: (pid, signal) => {
+        signalled.push([pid, signal]);
+      },
+      sleep: async () => undefined,
+      openUrl: (url) => {
+        opened.push(url);
+      },
+      platform: 'linux',
+      timeoutMs: 30,
+    });
+    assert.deepEqual(outcome, { action: 'handed_off', url: state.workbenchUrl, pid: 5001 });
+    assert.deepEqual(opened, [state.workbenchUrl], '必须唤醒已有工作台窗口');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.method, 'GET');
+    assert.equal(calls[0]?.authorization, `Bearer ${state.authToken}`);
+    assert.deepEqual(signalled, [], '同版本存活实例绝不能被杀');
+    assert.deepEqual(readRuntimeState(dir), state, '唤醒时不得删除运行态文件');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleExistingInstance asks the older running version to shut down and takes over', async () => {
+  const dir = tmpDir();
+  const state = runtimeStateFixture({ pid: 5002, port: 19002, version: '0.1.2', authToken: 'tok-old' });
+  writeRuntimeState(dir, state);
+  let alive = true;
+  const signalled: Array<[number, NodeJS.Signals]> = [];
+  const { fetchImpl, calls } = recordingFetch((url, init) => {
+    if (url === 'http://127.0.0.1:19002/api/local/status') {
+      return jsonResponse({ mode: 'desktop', version: '0.1.2' });
+    }
+    if (url === 'http://127.0.0.1:19002/api/local/shutdown') {
+      assert.equal(init?.method, 'POST');
+      alive = false;
+      return new Response(JSON.stringify({ ok: true, shuttingDown: true }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    throw new Error(`意外的探测地址：${url}`);
+  });
+  try {
+    const outcome = await handleExistingInstance({
+      dataDir: dir,
+      currentVersion: '0.1.3',
+      isPidAlive: () => alive,
+      fetchImpl,
+      signalPid: (pid, signal) => {
+        signalled.push([pid, signal]);
+      },
+      sleep: async () => undefined,
+      openUrl: () => {
+        throw new Error('覆盖安装新版本时不应唤醒旧窗口');
+      },
+      platform: 'linux',
+      timeoutMs: 50,
+    });
+    assert.deepEqual(outcome, { action: 'replaced', oldPid: 5002, oldVersion: '0.1.2' });
+    assert.deepEqual(
+      calls.map((call) => `${call.method} ${call.url}`),
+      ['GET http://127.0.0.1:19002/api/local/status', 'POST http://127.0.0.1:19002/api/local/shutdown'],
+      '必须先确认存活再请求 graceful shutdown',
+    );
+    assert.equal(calls[1]?.authorization, 'Bearer tok-old');
+    assert.deepEqual(signalled, [], '优雅关停成功时不应回退 SIGTERM');
+    assert.equal(readRuntimeState(dir), null, '旧进程退出后必须清理运行态文件');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleExistingInstance signals a legacy profile.lock holder on POSIX and refuses on Windows', async () => {
+  const dir = tmpDir();
+  fs.writeFileSync(
+    path.join(dir, 'profile.lock'),
+    `${JSON.stringify(
+      {
+        pid: 5003,
+        owner: 'cardradar-desktop',
+        acquiredAt: '2026-01-01T00:00:00.000Z',
+        heartbeatAt: '2026-01-01T00:00:00.000Z',
+        token: 'lock-token',
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  let alive = true;
+  const signalled: Array<[number, NodeJS.Signals]> = [];
+  const fetchImpl = (async () => {
+    throw new Error('没有 runtime.json 时不得发起 HTTP 探测');
+  }) as unknown as typeof fetch;
+  const shared = {
+    dataDir: dir,
+    currentVersion: '0.1.3',
+    isPidAlive: () => alive,
+    fetchImpl,
+    openUrl: () => {
+      throw new Error('接管旧版进程时不应打开窗口');
+    },
+    sleep: async () => undefined,
+    timeoutMs: 50,
+  };
+  try {
+    const replaced = await handleExistingInstance({
+      ...shared,
+      platform: 'linux',
+      signalPid: (pid, signal) => {
+        signalled.push([pid, signal]);
+        alive = false;
+      },
+    });
+    assert.deepEqual(replaced, { action: 'replaced', oldPid: 5003, oldVersion: 'legacy' });
+    assert.deepEqual(signalled, [[5003, 'SIGTERM']], 'POSIX 平台必须向旧版进程发送 SIGTERM');
+
+    alive = true;
+    signalled.length = 0;
+    const blocked = await handleExistingInstance({
+      ...shared,
+      platform: 'win32',
+      signalPid: (pid, signal) => {
+        signalled.push([pid, signal]);
+      },
+    });
+    assert.equal(blocked.action, 'blocked');
+    assert.match(blocked.action === 'blocked' ? blocked.reason : '', /旧版 CardRadar 进程仍在后台运行/);
+    assert.deepEqual(signalled, [], 'Windows 上不得发送 POSIX 信号');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleExistingInstance blocks when the old process ignores the graceful shutdown request', async () => {
+  const dir = tmpDir();
+  const state = runtimeStateFixture({ pid: 5005, port: 19005, version: '0.1.2' });
+  writeRuntimeState(dir, state);
+  const signalled: Array<[number, NodeJS.Signals]> = [];
+  const { fetchImpl } = recordingFetch((url) => {
+    if (url.endsWith('/api/local/status')) return jsonResponse({ mode: 'desktop' });
+    return new Response(JSON.stringify({ error: 'BOOM' }), { status: 500 });
+  });
+  try {
+    const outcome = await handleExistingInstance({
+      dataDir: dir,
+      currentVersion: '0.1.3',
+      isPidAlive: () => true,
+      fetchImpl,
+      signalPid: (pid, signal) => {
+        signalled.push([pid, signal]);
+      },
+      sleep: async () => undefined,
+      openUrl: () => undefined,
+      platform: 'linux',
+      timeoutMs: 0,
+    });
+    assert.equal(outcome.action, 'blocked');
+    assert.match(outcome.action === 'blocked' ? outcome.reason : '', /5005/);
+    assert.deepEqual(signalled, [[5005, 'SIGTERM']], 'shutdown 请求失败时 POSIX 回退 SIGTERM');
+    assert.deepEqual(readRuntimeState(dir), state, '旧进程未退出时不得删除运行态文件');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleExistingInstance cleans a dead-pid runtime.json and starts fresh', async () => {
+  const dir = tmpDir();
+  writeRuntimeState(dir, runtimeStateFixture({ pid: 5004, port: 19004 }));
+  let probed = false;
+  const fetchImpl = (async () => {
+    probed = true;
+    throw new Error('死进程不应被 HTTP 探测');
+  }) as unknown as typeof fetch;
+  try {
+    const outcome = await handleExistingInstance({
+      dataDir: dir,
+      currentVersion: '0.1.3',
+      isPidAlive: () => false,
+      fetchImpl,
+      signalPid: () => {
+        throw new Error('死进程不应收到信号');
+      },
+      sleep: async () => undefined,
+      openUrl: () => {
+        throw new Error('无窗口可唤醒');
+      },
+      platform: 'linux',
+      timeoutMs: 20,
+    });
+    assert.deepEqual(outcome, { action: 'start_fresh' });
+    assert.equal(probed, false);
+    assert.equal(readRuntimeState(dir), null, '过期运行态必须被自动清理');
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -327,7 +327,7 @@ const CLAIM_ENTRY_OPTIONS: Array<{ value: ClaimEntry; label: string }> = [
   { value: 'brand_subsidy_activity', label: '百亿补贴活动页' },
   { value: 'coupon_center', label: '领券中心' },
   { value: 'checkin_page', label: '每日签到' },
-  { value: 'egg_smash_page', label: '砸金蛋红包' },
+  { value: 'egg_smash_page', label: '超级满减 / 互动红包' },
 ];
 const CLAIM_RESULT_LABELS: Record<ClaimResultStatus, string> = {
   claimed: '领到了',
@@ -358,7 +358,7 @@ const CLAIM_ENTRY_HINTS: Record<ClaimEntry, string> = {
   brand_subsidy_activity: '品牌补贴与平台券',
   coupon_center: '商品无门槛券',
   checkin_page: '每日小额签到券',
-  egg_smash_page: '免费砸蛋红包与消费券',
+  egg_smash_page: '官方满减专场与免费互动红包',
 };
 
 type CouponPresetKind = Parameters<typeof presetCoupon>[0];
@@ -1375,6 +1375,7 @@ export function WorkbenchPage() {
         summary?: ClaimSummary;
         wallet?: LocalWallet;
         halted?: boolean;
+        warnings?: string[];
         error?: PddApiError;
       }>('/api/local/pdd/claim/run', {
         method: 'POST',
@@ -1389,11 +1390,18 @@ export function WorkbenchPage() {
       }
       if (res.halted) setClaimHalted(true);
       if (res.summary) {
+        const summaryText = `这轮走了 ${res.summary.executed} 步，领到 ${res.summary.claimed} 张，跳过 ${res.summary.skipped} 张，没领成 ${res.summary.failed} 张。`;
+        const warnings = res.warnings?.filter((item) => typeof item === 'string' && item.trim()) ?? [];
+        // 一张没领到、但只是某个入口暂时没券时，用柔和提示替代「全军覆没」的错觉。
         setClaimMessage(
-          `这轮走了 ${res.summary.executed} 步，领到 ${res.summary.claimed} 张，跳过 ${res.summary.skipped} 张，没领成 ${res.summary.failed} 张。`,
+          res.ok && res.summary.claimed === 0 && warnings.length > 0
+            ? warnings.join('；')
+            : summaryText,
         );
       }
       if (!res.ok) {
+        // 报错时清空进度文案，避免左侧红色报错旁边还挂着「正在按顺序去领券……」。
+        setClaimMessage('');
         setClaimError(res.error?.message ?? '这轮没领成，请稍后再试。');
       } else if (res.halted) {
         setClaimError('拼多多那边弹出验证，已经自动停手了。');
@@ -1402,6 +1410,7 @@ export function WorkbenchPage() {
       await refreshStatus();
       await loadClaimHistory();
     } catch (err) {
+      setClaimMessage('');
       setClaimError(err instanceof Error ? err.message : '这轮没领成，请稍后再试。');
     } finally {
       setClaimBusy(false);

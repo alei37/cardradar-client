@@ -78,8 +78,8 @@ const ENTRY_LIST: readonly EntryDefinition[] = [
   },
   {
     entry: 'egg_smash_page',
-    label: '砸金蛋红包',
-    hint: '只砸免费金蛋，遇付费弹窗即停',
+    label: '超级满减 / 互动红包',
+    hint: '官方满减专场与免费互动红包，遇付费弹窗即停',
     Icon: Egg,
   },
   {
@@ -319,6 +319,7 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
   }, []);
 
   const presentation = sessionPresentation(session, native);
+  const loggedIn = session?.state === 'LOGGED_IN';
   const items = wallet?.items ?? [];
 
   const todayLogs = useMemo(() => {
@@ -571,7 +572,17 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
             <strong>{presentation.title}</strong>
             <span>{presentation.detail}</span>
           </div>
-          {native ? (
+          {native && !loggedIn ? (
+            <button
+              type="button"
+              className="button button-primary session-action"
+              disabled={busyEntry !== null}
+              onClick={() => void handleEntry('personal_center')}
+            >
+              {busyEntry === 'personal_center' ? '打开中…' : '去登录'}
+            </button>
+          ) : null}
+          {native && loggedIn ? (
             <button type="button" className="icon-button" onClick={() => void handleLogout()} aria-label="退出拼多多登录">
               <LogOut size={18} aria-hidden="true" />
             </button>
@@ -609,13 +620,28 @@ export function CouponsView({ wallet, onWalletChange, notify }: CouponsViewProps
               type="button"
               className="button button-primary button-block cruise-button"
               disabled={busyEntry !== null}
-              onClick={() => void handleEntry('brand_subsidy_activity', { autoSweep: true })}
+              onClick={() => {
+                // 未登录时主按钮只做一件事：先把账号登进内置浏览器，再谈巡航。
+                if (native && !loggedIn) {
+                  void handleEntry('personal_center');
+                  return;
+                }
+                void handleEntry('brand_subsidy_activity', { autoSweep: true });
+              }}
             >
               <Zap size={17} aria-hidden="true" />
-              {cruiseBusy ? '正在依次巡航 4 个入口…' : '一键巡航领全部免费券'}
+              {native && !loggedIn
+                ? busyEntry === 'personal_center'
+                  ? '打开中…'
+                  : '先登录拼多多账号'
+                : cruiseBusy
+                  ? '正在依次巡航 4 个入口…'
+                  : '一键巡航领全部免费券'}
             </button>
             <p className="fine-print">
-              依次打开百亿补贴 → 领券中心 → 每日签到 → 砸金蛋，逐页领取通过护栏校验的免费券；未登录或遇到安全验证会立即停手。
+              {native && !loggedIn
+                ? '登录拼多多后，即可一键依次巡航百亿补贴 → 领券中心 → 每日签到 → 超级满减，逐页领取通过护栏校验的免费券。'
+                : '依次打开百亿补贴 → 领券中心 → 每日签到 → 超级满减，逐页领取通过护栏校验的免费券；未登录或遇到安全验证会立即停手。'}
             </p>
             <div className="entry-list">
               {ENTRY_LIST.map(({ entry, label, hint, Icon }) => (

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { LocalNotification } from '@cardradar/pdd-core';
+import type { ClaimEntry, LocalNotification } from '@cardradar/pdd-core';
 import {
   BROWSER_NOT_FOUND_MESSAGE,
   DesktopChromiumAdapter,
@@ -11,6 +11,7 @@ import {
   detectVerificationPage,
   findBrowserExecutable,
   forceKillDesktopBrowsers,
+  isSafeDynamicActivityUrl,
   isSafeFreeClaimButton,
   isUnsafeClaimButton,
   parseCouponCardsFromText,
@@ -78,6 +79,8 @@ class FakePage implements DesktopPage {
   price: { listPrice: number | null; subsidyPrice: number | null; variantKey: string | null } | null = null;
   clicks: string[] = [];
   gotoCalls: string[] = [];
+  /** 模拟入口失效后 302 到引导页 / 离线页。 */
+  gotoRedirectUrl: string | null = null;
   /** 元素选择器 → 实时 innerText（模拟 DOM 复用导致文案变化）。 */
   elementTexts: Record<string, string> = {};
   /** 点击后的 DOM 变化（模拟按钮 / 卡片被替换成已领取状态或弹失败 toast）。 */
@@ -93,7 +96,7 @@ class FakePage implements DesktopPage {
     this.activeGotos += 1;
     this.maxConcurrentGotos = Math.max(this.maxConcurrentGotos, this.activeGotos);
     if (this.gotoDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.gotoDelayMs));
-    this.urlValue = url;
+    this.urlValue = this.gotoRedirectUrl ?? url;
     this.gotoCalls.push(url);
     this.activeGotos -= 1;
   }
@@ -1971,4 +1974,177 @@ test('P1 真实 H5：裸 div 券面与 span 叶子按钮都能被收集并完成
       assert.match(page.clicks[0] ?? '', /^\[data-cardradar-claim-x\d+="1"\]$/, '必须点到叶子 span 节点');
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// 现网真实入口 URL / 动态活动清单 / 引导页重定向 / SPA 水合
+// ---------------------------------------------------------------------------
+
+const REAL_ENTRY_URLS: Record<string, string> = {
+  brand_subsidy_activity: 'https://mobile.yangkeduo.com/brand_activity_subsidy.html',
+  coupon_center: 'https://mobile.yangkeduo.com/psnl_coupon_center.html?scene_group=10&source=18',
+  checkin_page:
+    'https://mobile.yangkeduo.com/havana_mianfei_packet.html?_pdd_fs=1&_pdd_tc=676666&_pdd_sbs=1',
+  egg_smash_page:
+    'https://mobile.yangkeduo.com/attendance.html?type=1&id=192070&_pdd_fs=1&_pdd_tc=ffffff&_pdd_sbs=1',
+};
+
+test('P1 四个免费入口直达现网真实地址，券包走 coupons.html，空券返回空数组不崩溃', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    page.bodyText = '优惠券 今日暂无可领取的免费券，明天再来看看';
+    page.couponCards = [];
+    page.candidates = [];
+    for (const [entry, expectedUrl] of Object.entries(REAL_ENTRY_URLS)) {
+      page.gotoCalls.length = 0;
+      const result = await adapter.readCouponEntry(entry as ClaimEntry);
+      assert.equal(result.ok, true, result.ok ? '' : result.error.message);
+      if (!result.ok) throw new Error('真实入口应可读取');
+      assert.deepEqual(result.value, [], '今天没券也必须正常返回空列表');
+      assert.deepEqual(page.gotoCalls, [expectedUrl], `${entry} 必须使用现网真实地址`);
+    }
+
+    page.gotoCalls.length = 0;
+    const wallet = await adapter.readCouponWallet();
+    assert.equal(wallet.ok, true, wallet.ok ? '' : wallet.error.message);
+    if (!wallet.ok) throw new Error('空券包不应报错');
+    assert.deepEqual(wallet.value.items, []);
+    assert.deepEqual(page.gotoCalls, ['https://mobile.yangkeduo.com/coupons.html']);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P1 isSafeDynamicActivityUrl 拦下付费 / 引导页 / 站外地址并放行真实免费活动页', () => {
+  for (const url of [...Object.values(REAL_ENTRY_URLS), 'https://mobile.yangkeduo.com/coupons.html']) {
+    assert.equal(isSafeDynamicActivityUrl(url), true, `${url} 应放行`);
+  }
+  const rejected = [
+    'https://mobile.yangkeduo.com/hub_monthly_card.html',
+    'https://mobile.yangkeduo.com/monthly_card.html?from=home',
+    'https://mobile.yangkeduo.com/portal.html?redirect_from=checkin_page',
+    'https://mobile.yangkeduo.com/offline.html',
+    'https://mobile.yangkeduo.com/order_checkout.html',
+    'https://mobile.yangkeduo.com/pay.html?order_id=1',
+    'https://mobile.yangkeduo.com/cashier.html',
+    'https://mobile.yangkeduo.com/confirm_order.html',
+    'https://mobile.yangkeduo.com/deposit.html',
+    'http://mobile.yangkeduo.com/attendance.html?type=1&id=192070',
+    'https://evil.example.com/attendance.html?type=1&id=192070',
+    'javascript:alert(1)',
+    '',
+  ];
+  for (const url of rejected) {
+    assert.equal(isSafeDynamicActivityUrl(url), false, `${url} 必须被拦截`);
+  }
+});
+
+test('P1 入口 302 到 portal / offline 时明确报「已下线」，券包页同样不误报', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    page.bodyText = '优惠券 今日暂无可用券';
+    page.gotoRedirectUrl = 'https://mobile.yangkeduo.com/portal.html?redirect_from=checkin_page';
+    const entry = await adapter.readCouponEntry('checkin_page');
+    assert.equal(entry.ok, false);
+    if (!entry.ok) {
+      assert.equal(entry.error.code, 'PAGE_SHAPE_CHANGED');
+      assert.match(entry.error.message, /已下线或跳转引导页/);
+    }
+
+    page.gotoRedirectUrl = 'https://mobile.yangkeduo.com/offline.html';
+    const wallet = await adapter.readCouponWallet();
+    assert.equal(wallet.ok, false);
+    if (!wallet.ok) assert.equal(wallet.error.code, 'PAGE_SHAPE_CHANGED');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P1 setEntryUrlOverrides 只采纳安全免费入口，绝不覆盖 monthly_card', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    const dynamicUrl = 'https://mobile.yangkeduo.com/brand_activity_subsidy.html?scene=cloud';
+    adapter.setEntryUrlOverrides({
+      brand_subsidy_activity: dynamicUrl,
+      coupon_center: 'https://mobile.yangkeduo.com/hub_monthly_card.html',
+      egg_smash_page: 'https://evil.example.com/attendance.html',
+      monthly_card: 'https://mobile.yangkeduo.com/attendance.html?type=1&id=192070',
+    });
+
+    page.bodyText = '优惠券';
+    page.couponCards = ['满300减50 立即领取'];
+    page.gotoCalls.length = 0;
+    const overridden = await adapter.readCouponEntry('brand_subsidy_activity');
+    assert.equal(overridden.ok, true, overridden.ok ? '' : overridden.error.message);
+    assert.deepEqual(page.gotoCalls, [dynamicUrl], '云端安全覆盖必须生效');
+
+    page.couponCards = [];
+    page.gotoCalls.length = 0;
+    const rejected = await adapter.readCouponEntry('coupon_center');
+    assert.equal(rejected.ok, true, rejected.ok ? '' : rejected.error.message);
+    assert.deepEqual(
+      page.gotoCalls,
+      [REAL_ENTRY_URLS.coupon_center],
+      '付费月卡 URL 覆盖必须被忽略，回落到真实免费入口',
+    );
+
+    page.gotoCalls.length = 0;
+    const monthly = await adapter.claimCoupon('monthly_card', 'anything');
+    assert.equal(monthly.ok, false);
+    if (!monthly.ok) assert.equal(monthly.error.code, 'PAGE_SHAPE_CHANGED');
+    assert.deepEqual(page.gotoCalls, [], '省钱月卡入口绝不导航');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P1 正常渲染但今日无新券返回空数组，完全空白壳才报结构变化', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    page.bodyText = '领券中心 今天可领的券已经领完了，明天 0 点更新';
+    page.couponCards = [];
+    page.candidates = [];
+    const empty = await adapter.readCouponEntry('coupon_center');
+    assert.equal(empty.ok, true, '今天没新券不能被误报成崩溃错误');
+    if (empty.ok) assert.deepEqual(empty.value, []);
+
+    page.bodyText = '';
+    const blank = await adapter.readCouponEntry('coupon_center');
+    assert.equal(blank.ok, false);
+    if (!blank.ok) {
+      assert.equal(blank.error.code, 'PAGE_SHAPE_CHANGED');
+      assert.match(blank.error.message, /未识别到券卡片/);
+    }
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('P1 真实 SPA 页正文过短时补等水合，最多 2 次 × 700ms', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness();
+  try {
+    let waits = 0;
+    page.bodyText = '券';
+    page.couponCards = [];
+    page.candidates = [];
+    (page as unknown as { waitForTimeout?: (delay: number) => Promise<void> }).waitForTimeout =
+      async () => {
+        waits += 1;
+        if (waits >= 2) {
+          page.bodyText =
+            '优惠券 今日暂无可领取的免费券，活动规则与常见问题都在页面底部说明里，明天零点更新。';
+        }
+      };
+    const result = await adapter.readCouponEntry('coupon_center');
+    assert.equal(result.ok, true, result.ok ? '' : result.error.message);
+    if (result.ok) assert.deepEqual(result.value, []);
+    assert.equal(waits, 2, '首屏过短时必须补等一次让 SPA 水合');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
 });

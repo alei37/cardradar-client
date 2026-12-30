@@ -23,6 +23,7 @@ import {
   ProfileLock,
   SessionMachine,
   type ClaimQueuePolicy,
+  type ClaimEntry,
   type CouponClaimResult,
   type CouponItem,
   type CouponType,
@@ -193,6 +194,11 @@ export interface DesktopSidecarOptions {
   updater?: ClientUpdater;
   /** 应用更新后需要重启时的回调（CLI 用它优雅关停并拉起新版本）。 */
   onRequestRestart?: () => void | Promise<void>;
+  /**
+   * 收到 `POST /api/local/shutdown` 后的优雅关停回调（CLI 用它释放端口、SQLite、
+   * Chromium 与 `profile.lock`）。新版本覆盖安装后由新进程调用旧进程的这个接口。
+   */
+  onRequestShutdown?: () => void;
   /** 仅测试用：显式允许 http / 本机地址的 Webhook（生产必须保持关闭）。 */
   allowUnsafeWebhook?: boolean;
   /** 仅测试 / 自定义环境注入的 DNS 解析实现；返回目标主机解析到的全部 IP。 */
@@ -375,6 +381,55 @@ const PDD_CLAIM_ENTRIES = [
 const claimRunSchema = z.object({
   entries: z.array(z.enum(PDD_CLAIM_ENTRIES)).max(4).optional(),
 });
+
+/** 领券入口的中文名：只用于 warning 文案，不参与任何请求参数。 */
+const PDD_CLAIM_ENTRY_LABELS: Record<(typeof PDD_CLAIM_ENTRIES)[number], string> = {
+  brand_subsidy_activity: '百亿补贴活动页',
+  coupon_center: '领券中心',
+  checkin_page: '每日签到',
+  egg_smash_page: '超级满减 / 互动红包',
+};
+
+/** 云端自动化活动清单的拉取超时：只做「尽力热更新」，超时 / 失败一律静默跳过。 */
+const CLOUD_COUPON_ACTIVITY_TIMEOUT_MS = 3_000;
+
+type ClaimEntryUrlOverrides = Partial<Record<ClaimEntry, string>>;
+
+/**
+ * 从云端 `/api/coupon-activities` 响应里挑出免费入口 → URL。
+ *
+ * 兼容两种合理结构（服务端可任选其一演进，不破坏旧客户端）：
+ * - `{ activities: [{ entry: 'coupon_center', url: 'https://...' }] }`
+ * - `{ activities: { coupon_center: 'https://...' } }`
+ *
+ * 只做形状提取；URL 是否安全由适配器的 `isSafeDynamicActivityUrl` 再校验一次。
+ */
+export function pickClaimEntryOverrides(payload: unknown): ClaimEntryUrlOverrides {
+  const out: ClaimEntryUrlOverrides = {};
+  if (!payload || typeof payload !== 'object') return out;
+  const activities = (payload as { activities?: unknown }).activities;
+  const allowed = new Set<string>(PDD_CLAIM_ENTRIES);
+  const remember = (entry: unknown, url: unknown): void => {
+    if (typeof entry !== 'string' || typeof url !== 'string') return;
+    const normalized = entry.trim();
+    if (!allowed.has(normalized)) return;
+    out[normalized as ClaimEntry] = url.trim();
+  };
+  if (Array.isArray(activities)) {
+    for (const item of activities) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as { entry?: unknown; url?: unknown };
+      remember(record.entry, record.url);
+    }
+    return out;
+  }
+  if (activities && typeof activities === 'object') {
+    for (const [entry, url] of Object.entries(activities as Record<string, unknown>)) {
+      remember(entry, url);
+    }
+  }
+  return out;
+}
 
 const DEFAULT_CLAIM_POLICY: ClaimQueuePolicy = {
   dailyLimit: 30,
@@ -1338,6 +1393,63 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       }
     }
   };
+  /**
+   * 领券前尽力拉取云端动态免费活动清单（超时 3s，失败静默跳过，绝不阻断领券）。
+   *
+   * 只有云端地址通过 `isSafeSyncTarget` 校验时才会发起请求；返回的 URL 仍由适配器
+   * 的 `isSafeDynamicActivityUrl` 二次校验后才允许覆盖入口。
+   */
+  const fetchCloudClaimEntryOverrides = async (): Promise<ClaimEntryUrlOverrides> => {
+    if (!isSafeSyncTarget(cloudApiBase, cloudApiBase)) return {};
+    try {
+      const response = await fetchSnapshotWithSafeRedirects(
+        fetchImpl,
+        `${cloudApiBase}/api/coupon-activities`,
+        cloudApiBase,
+        { accept: 'application/json' },
+        AbortSignal.timeout(CLOUD_COUPON_ACTIVITY_TIMEOUT_MS),
+        async (url) => {
+          await assertSafeResolvedHost(url, true);
+        },
+      );
+      if (!response.ok) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // 取消响应体失败不影响「跳过动态清单」。
+        }
+        return {};
+      }
+      let payload: unknown;
+      if (typeof response.text === 'function') {
+        const rawBody = await response.text();
+        payload = rawBody.trim() ? JSON.parse(rawBody) : null;
+      } else {
+        payload = await response.json();
+      }
+      return pickClaimEntryOverrides(payload);
+    } catch {
+      return {};
+    }
+  };
+
+  /** 把云端动态入口注入适配器；适配器不支持时静默跳过（离线 / 旧内核兼容）。 */
+  const applyClaimEntryOverrides = (
+    adapter: PddCoreAdapter,
+    overrides: ClaimEntryUrlOverrides,
+  ): void => {
+    if (Object.keys(overrides).length === 0) return;
+    const target = adapter as PddCoreAdapter & {
+      setEntryUrlOverrides?: (next: ClaimEntryUrlOverrides) => void;
+    };
+    if (typeof target.setEntryUrlOverrides !== 'function') return;
+    try {
+      target.setEntryUrlOverrides(overrides);
+    } catch {
+      // 动态清单只做热更新：注入失败绝不影响领券主流程。
+    }
+  };
+
   // 客户端更新引擎：检查只读、可离线测试；只有用户点击后才会真正下载 / 替换。
   const updater =
     options.updater ??
@@ -1351,6 +1463,9 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       fetchImpl,
     });
   const requestRestart = options.onRequestRestart;
+  const requestShutdown = options.onRequestShutdown;
+  /** 当前客户端版本：随更新引擎一起解析，供 `/api/local/status` 与新实例协商使用。 */
+  const currentVersion = updater.currentVersion;
   /** 响应发出后再异步触发重启：先让工作台拿到「更新已就绪」，再由 CLI 优雅重启。 */
   const scheduleRequestRestart = (): void => {
     if (!requestRestart) return;
@@ -2018,6 +2133,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     const sessionState = sessionMachine.state;
     return c.json({
       mode: 'desktop',
+      version: currentVersion,
       dataDir,
       dbPath,
       cloudApiBase,
@@ -2053,6 +2169,24 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         haltOnVerify: true,
       },
     });
+  });
+
+  /**
+   * 单实例接管：新版本覆盖安装后，新进程在抢锁 / 监听端口前先请求旧进程优雅退出。
+   *
+   * 必须先回 202 再延时触发关停：这样旧进程能先把响应写回给调用方，随后才释放
+   * 端口、SQLite、Chromium 与 `profile.lock`，Linux / Windows / macOS 表现一致。
+   */
+  app.post('/api/local/shutdown', (c) => {
+    const timer = setTimeout(() => {
+      try {
+        requestShutdown?.();
+      } catch {
+        // 关停回调出错由 CLI 的兜底逻辑处理，绝不影响已返回的 202 响应。
+      }
+    }, 80);
+    (timer as { unref?: () => void }).unref?.();
+    return c.json({ ok: true, shuttingDown: true }, 202);
   });
 
   app.post('/api/local/sync', async (c) => {
@@ -2966,12 +3100,16 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       }
       const entries = Array.from(new Set(parsed.data.entries ?? [...PDD_CLAIM_ENTRIES]));
       const adapter = ensurePddAdapter();
+      // 领券前尽力热更新云端免费活动入口：失败 / 超时静默跳过，绝不阻断本轮领券。
+      applyClaimEntryOverrides(adapter, await fetchCloudClaimEntryOverrides());
       const orchestrator = ensureClaimOrchestrator(adapter);
       // 会话已经人工恢复、但编排器仍停留在旧的熔断态时，先复位，避免本轮直接空转。
       if (orchestrator.halted && !isClaimHalted()) orchestrator.resume();
       const queuedKeys = new Set(
         orchestrator.queue.map((task) => `${task.entry}:${task.couponId ?? ''}`),
       );
+      // 单个入口改版 / 临时失效只记一条警告，绝不中断其余入口的扫描与领取。
+      const entryWarnings: string[] = [];
       for (const entry of entries) {
         const discovered = await adapter.readCouponEntry(entry);
         if (!discovered.ok) {
@@ -2979,9 +3117,18 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
             claimHalted = true;
             await syncSessionFromAdapter(adapter).catch(() => undefined);
             if (sessionMachine.state !== 'NEED_VERIFY') forceNeedVerify('unknown');
-            return c.json({ ok: false, halted: true, error: discovered.error });
+            return c.json({ ok: false, halted: true, warnings: entryWarnings, error: discovered.error });
           }
-          return c.json({ ok: false, halted: false, error: discovered.error });
+          if (discovered.error.code === 'NOT_LOGGED_IN') {
+            return c.json({ ok: false, halted: false, warnings: entryWarnings, error: discovered.error });
+          }
+          if (discovered.error.code === 'PAGE_SHAPE_CHANGED' || discovered.error.code === 'INTERNAL') {
+            entryWarnings.push(
+              `${PDD_CLAIM_ENTRY_LABELS[entry] ?? entry}：${discovered.error.message}`,
+            );
+            continue;
+          }
+          return c.json({ ok: false, halted: false, warnings: entryWarnings, error: discovered.error });
         }
         const seen = new Set<string>();
         for (const coupon of discovered.value) {
@@ -3059,6 +3206,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         summary,
         wallet,
         halted,
+        warnings: entryWarnings,
         ...(halted ? { error: { code: 'NEED_VERIFY', message: PDD_NEED_VERIFY_MESSAGE } } : {}),
       });
     } finally {
