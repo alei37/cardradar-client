@@ -250,6 +250,7 @@ a {
 }
 
 .update-bar {
+  position: relative;
   flex: none;
   display: flex;
   align-items: center;
@@ -301,6 +302,57 @@ a {
 .update-link:active {
   background: var(--red-fill-active);
   border-color: var(--red-fill-active);
+}
+
+.update-button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--red-fill);
+  border-radius: var(--radius-sm);
+  background: var(--red-fill);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.update-button:active:not(:disabled) {
+  background: var(--red-fill-active);
+  border-color: var(--red-fill-active);
+}
+
+.update-button:disabled {
+  opacity: 0.72;
+}
+
+.update-status {
+  font-variant-numeric: tabular-nums;
+}
+
+.update-progress {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 3px;
+  overflow: hidden;
+  background: var(--yellow-line);
+}
+
+.update-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--red-fill);
+  transition: width 160ms linear;
+}
+
+.update-bar.is-busy {
+  border-bottom-color: var(--red-fill);
 }
 
 .app-main {
@@ -2606,7 +2658,8 @@ body:has(.sheet-layer) .toast {
     display: none;
   }
 
-  .update-link {
+  .update-link,
+  .update-button {
     padding: 0 10px;
     font-size: 12px;
   }

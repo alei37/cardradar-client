@@ -38,6 +38,8 @@ export interface MobileUpdateInfo {
   updateAvailable: boolean;
   /** 优先国内镜像；没有镜像时才回退 GitHub。 */
   downloadUrl: string;
+  /** 镜像下载失败时自动回退的原始地址（通常为 GitHub Release）；没有镜像时为空。 */
+  fallbackUrl?: string;
   mirrorPreferred: boolean;
   filename: string;
   sha256: string;
@@ -132,12 +134,15 @@ function toInfo(
   currentVersion: string,
   checkedFrom: string,
 ): MobileUpdateInfo {
+  // 镜像与原始地址相同时不构成回退关系，只按原始地址下载。
+  const mirrorUrl = asset.mirrorUrl && asset.mirrorUrl !== asset.url ? asset.mirrorUrl : null;
   return {
     currentVersion,
     latestVersion: manifest.version,
     updateAvailable: isNewerVersion(manifest.version, currentVersion),
-    downloadUrl: asset.mirrorUrl ?? asset.url,
-    mirrorPreferred: Boolean(asset.mirrorUrl),
+    downloadUrl: mirrorUrl ?? asset.url,
+    ...(mirrorUrl ? { fallbackUrl: asset.url } : {}),
+    mirrorPreferred: mirrorUrl !== null,
     filename: asset.filename,
     sha256: asset.sha256,
     size: asset.size,

@@ -1,6 +1,6 @@
 {
   "name": "@cardradar/local-db",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "description": "CardRadar 客户端本地只读价格库（node:sqlite，只做公开快照导入与只读查询）",

@@ -24,7 +24,15 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { DEFAULT_CLOUD_URL, syncPriceWatchConfig } from './bridge/native.ts';
+import {
+  DEFAULT_CLOUD_URL,
+  INITIAL_UPDATE_INSTALL_STATE,
+  downloadAndInstallApk,
+  isNativeApp,
+  nativePlatformName,
+  syncPriceWatchConfig,
+  type UpdateInstallState,
+} from './bridge/native.ts';
 import {
   OFFER_MAX_AGE_MS,
   buildMobileGameSummaries,
@@ -96,6 +104,28 @@ interface ToastState {
   id: number;
   message: string;
   tone: NoticeTone;
+}
+
+/** 顶部更新条 / 设置页按钮文案：原生下载安装流程的实时状态。 */
+function updateInstallLabel(state: UpdateInstallState): string {
+  switch (state.phase) {
+    case 'downloading':
+      return `下载中 ${state.percent}%`;
+    case 'verifying':
+      return '校验中…';
+    case 'installing':
+      return '打开安装器…';
+    case 'permission_required':
+      return '继续安装';
+    case 'error':
+      return '重试下载并安装';
+    default:
+      return '一键下载并安装';
+  }
+}
+
+function isInstallBusy(state: UpdateInstallState): boolean {
+  return state.phase === 'downloading' || state.phase === 'verifying';
 }
 
 interface ErrorBoundaryProps {
@@ -182,11 +212,17 @@ function MobileApp() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [updateInfo, setUpdateInfo] = useState<MobileUpdateInfo | null>(null);
   const [updateBarDismissed, setUpdateBarDismissed] = useState(false);
+  const [updateInstallState, setUpdateInstallState] = useState<UpdateInstallState>(
+    INITIAL_UPDATE_INSTALL_STATE,
+  );
   const mainRef = useRef<HTMLElement | null>(null);
   const toastTimer = useRef<number | null>(null);
   const bootedRef = useRef(false);
   const autoSyncRef = useRef(false);
   const alertSyncKeyRef = useRef('');
+  const installBusyRef = useRef(false);
+  // APK 一键安装只在原生 Android 容器里可用；浏览器预览继续走直链下载。
+  const nativeUpdateSupported = isNativeApp() && nativePlatformName() === 'android';
 
   const notify = useCallback((message: string, tone: NoticeTone = 'ok') => {
     setToast({ id: Date.now(), message, tone });
@@ -297,6 +333,58 @@ function MobileApp() {
     },
     [notify],
   );
+
+  // 发现 / 切换到另一个版本时重置一键安装状态，避免沿用上一个版本的成功或错误提示。
+  useEffect(() => {
+    setUpdateInstallState(INITIAL_UPDATE_INSTALL_STATE);
+    installBusyRef.current = false;
+  }, [updateInfo?.latestVersion]);
+
+  /**
+   * App 内一键下载并安装：原生负责流式下载、SHA-256 校验与唤起系统安装器，
+   * 这里只维护 UI 状态并节流展示进度。`permission_required` 时把按钮切成「继续安装」，
+   * 用户去系统设置打开「允许安装未知应用」再返回点击即可复用已校验的缓存包。
+   */
+  const handleInstallUpdate = useCallback(async (): Promise<void> => {
+    if (!updateInfo || !nativeUpdateSupported) return;
+    if (installBusyRef.current) return;
+    installBusyRef.current = true;
+    setUpdateInstallState({
+      phase: 'downloading',
+      percent: 0,
+      message: '正在下载安装包…',
+    });
+    try {
+      const result = await downloadAndInstallApk(updateInfo, (progress) => {
+        const percent = Number.isFinite(progress.percent)
+          ? Math.min(100, Math.max(0, Math.round(progress.percent)))
+          : 0;
+        setUpdateInstallState({
+          phase: progress.phase,
+          percent,
+          message: progress.message,
+        });
+      });
+      if (!result.ok) {
+        setUpdateInstallState({ phase: 'error', percent: 0, message: result.message });
+        notify(result.message, 'error');
+        return;
+      }
+      if (result.status === 'permission_required') {
+        setUpdateInstallState({ phase: 'permission_required', percent: 100, message: result.message });
+        notify(result.message, 'warn');
+        return;
+      }
+      setUpdateInstallState({ phase: 'installing', percent: 100, message: result.message });
+      notify(result.message, 'ok');
+    } catch (error) {
+      const message = `安装更新失败：${error instanceof Error ? error.message : String(error)}`;
+      setUpdateInstallState({ phase: 'error', percent: 0, message });
+      notify(message, 'error');
+    } finally {
+      installBusyRef.current = false;
+    }
+  }, [nativeUpdateSupported, notify, updateInfo]);
 
   useEffect(() => {
     if (bootedRef.current) return;
@@ -521,6 +609,10 @@ function MobileApp() {
     );
   }
 
+  const updateInstallBusy = isInstallBusy(updateInstallState);
+  const showUpdateProgress =
+    updateInstallBusy || updateInstallState.phase === 'permission_required';
+
   return (
     <div className="app">
       <Sidebar tab={tab} wishlistHitCount={wishlistHitCount} onSelect={setTab} />
@@ -528,7 +620,7 @@ function MobileApp() {
         <Topbar />
 
         {updateInfo && !updateBarDismissed ? (
-          <div className="update-bar" role="status">
+          <div className={`update-bar${updateInstallBusy ? ' is-busy' : ''}`}>
             <CloudDownload size={18} aria-hidden="true" />
             <div className="update-copy">
               <strong>发现新版本 v{updateInfo.latestVersion}</strong>
@@ -536,15 +628,31 @@ function MobileApp() {
                 当前 v{APP_VERSION}
                 {updateInfo.mirrorPreferred ? ' · 优先国内镜像' : ' · 开源仓库 Release'}
               </span>
+              {nativeUpdateSupported && updateInstallState.message ? (
+                <span className="update-status" role="status">
+                  {updateInstallState.message}
+                </span>
+              ) : null}
             </div>
-            <a
-              className="update-link"
-              href={updateInfo.downloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              下载新版 APK
-            </a>
+            {nativeUpdateSupported ? (
+              <button
+                type="button"
+                className="update-button"
+                disabled={updateInstallBusy}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {updateInstallLabel(updateInstallState)}
+              </button>
+            ) : (
+              <a
+                className="update-link"
+                href={updateInfo.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                下载新版 APK
+              </a>
+            )}
             <button
               type="button"
               className="icon-button"
@@ -553,6 +661,21 @@ function MobileApp() {
             >
               <X size={18} aria-hidden="true" />
             </button>
+            {showUpdateProgress ? (
+              <span
+                className="update-progress"
+                role="progressbar"
+                aria-label="更新下载进度"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={updateInstallState.percent}
+              >
+                <span
+                  className="update-progress-fill"
+                  style={{ width: `${updateInstallState.percent}%` }}
+                />
+              </span>
+            ) : null}
           </div>
         ) : null}
 
@@ -606,6 +729,8 @@ function MobileApp() {
                 onCollectionChange={changeCollection}
                 onReload={reloadUserData}
                 onCheckUpdate={() => checkForUpdate(false)}
+                updateInstallState={updateInstallState}
+                onInstallUpdate={nativeUpdateSupported ? handleInstallUpdate : null}
                 notify={notify}
               />
             ) : null}

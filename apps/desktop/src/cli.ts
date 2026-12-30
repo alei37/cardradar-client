@@ -7,6 +7,7 @@
  *   pnpm desktop --open          # 优先用本机 Chrome / Edge 以独立应用窗口打开工作台
  *   pnpm desktop --open --browser  # 强制用系统默认浏览器的普通标签页打开
  *   pnpm desktop [--update-url=<url>] [--no-update-check]
+ *   pnpm desktop [--no-staged-release]
  *   pnpm desktop --port 18787 --cloud https://cardradar.cc --data-dir ~/.cardradar --sync
  *   pnpm desktop --help
  *   pnpm desktop --version
@@ -19,7 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { type SnapshotImportResult } from '@cardradar/local-db';
-import { isNewerVersion } from '@cardradar/shared';
+import { isNewerVersion, parseSemver } from '@cardradar/shared';
 import { forceKillDesktopBrowsers } from './pdd-browser-adapter.js';
 import {
   createDesktopRuntime,
@@ -234,6 +235,35 @@ function isCardRadarAppRoot(dir: string): boolean {
 }
 
 /**
+ * 发行安装根判定：打包脚本产出的目录只有 `cardradar-portable.json` / `portable.json`
+ * 与 `app/apps/desktop/dist/cli.js`，根目录没有 `package.json`。
+ *
+ * 只认标记文件里明确写着 CardRadar 的目录，避免把用户其它项目的 portable.json 当成更新目标。
+ */
+function isCardRadarPortableRoot(dir: string): boolean {
+  for (const marker of ['cardradar-portable.json', 'portable.json']) {
+    const markerPath = path.join(dir, marker);
+    if (!fs.existsSync(markerPath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as {
+        product?: unknown;
+        packageName?: unknown;
+      };
+      if (
+        parsed.product === 'CardRadar' ||
+        parsed.packageName === 'cardradar-client' ||
+        parsed.packageName === 'cardradar'
+      ) {
+        return true;
+      }
+    } catch {
+      // 标记文件损坏：继续尝试下一个候选。
+    }
+  }
+  return false;
+}
+
+/**
  * 安装根目录：从入口文件向上寻找 Git 工作副本 / pnpm workspace 根，便于更新引擎识别安装形态。
  *
  * 只有 package.json 的 name 明确为 `cardradar` 或 `cardradar-client` 的目录才认作仓库根，
@@ -242,11 +272,11 @@ function isCardRadarAppRoot(dir: string): boolean {
 export function resolveAppRoot(entry: string): string {
   let current = path.dirname(path.resolve(entry));
   for (let depth = 0; depth < 6; depth += 1) {
+    // 发行安装包（.deb / tar.gz / 安装器）根目录没有 package.json，优先按发行标记识别。
+    if (isCardRadarPortableRoot(current)) return current;
     const hasMarker =
       fs.existsSync(path.join(current, '.git')) ||
-      fs.existsSync(path.join(current, 'pnpm-workspace.yaml')) ||
-      fs.existsSync(path.join(current, 'portable.json')) ||
-      fs.existsSync(path.join(current, 'cardradar-portable.json'));
+      fs.existsSync(path.join(current, 'pnpm-workspace.yaml'));
     if (hasMarker && isCardRadarAppRoot(current)) {
       return current;
     }
@@ -256,8 +286,70 @@ export function resolveAppRoot(entry: string): string {
   }
   // 兜底：入口目录自身就是一个解压即用的发行目录（便携包 / 已暂存的新版本）。
   const entryDir = path.dirname(path.resolve(entry));
-  if (isCardRadarAppRoot(entryDir)) return entryDir;
+  if (isCardRadarPortableRoot(entryDir) || isCardRadarAppRoot(entryDir)) return entryDir;
   return process.cwd();
+}
+
+/** 热更新暂存目录的启动引导开关（子进程置 1，防止反复自我拉起）。 */
+const BOOTSTRAPPED_ENV = 'CARDRADAR_BOOTSTRAPPED';
+/** 基础安装入口：热更进程重启时回落到系统安装目录（/opt/cardradar-client 等）。 */
+const BASE_ENTRY_ENV = 'CARDRADAR_BASE_ENTRY';
+/** 基础安装版本：用于判断是否允许热更版本接管，以及零拷贝回滚。 */
+const BASE_VERSION_ENV = 'CARDRADAR_BASE_VERSION';
+
+export interface StagedBootstrapTargetOptions {
+  dataDir: string;
+  currentVersion: string;
+  currentEntry: string;
+  env?: NodeJS.ProcessEnv;
+  disableStaged?: boolean;
+}
+
+/**
+ * 计算「启动时是否应透明拉起已热更版本」。
+ *
+ * 仅当 `<dataDir>/updates/current.json` 指向一个严格更新的便携版、入口位于该版本的
+ * releases 目录内且真实存在时才接管；用户以后手工安装更高版本的 .deb / .exe 时，
+ * `currentVersion` 更高，这里返回 null，自动回到系统安装版而不是倒退。
+ */
+export function resolveStagedBootstrapTarget(
+  options: StagedBootstrapTargetOptions,
+): { entry: string; version: string } | null {
+  const env = options.env ?? process.env;
+  if (options.disableStaged === true || env[BOOTSTRAPPED_ENV] === '1') return null;
+
+  const dataDir = path.resolve(options.dataDir);
+  let pointer: { mode?: unknown; version?: unknown; entry?: unknown };
+  try {
+    const raw = fs.readFileSync(path.join(dataDir, 'updates', 'current.json'), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    pointer = parsed as { mode?: unknown; version?: unknown; entry?: unknown };
+  } catch {
+    return null;
+  }
+  if (pointer.mode !== 'portable') return null;
+  if (typeof pointer.version !== 'string' || !parseSemver(pointer.version.trim())) return null;
+  if (typeof pointer.entry !== 'string' || !pointer.entry.trim()) return null;
+
+  const version = pointer.version.trim();
+  // 只有已暂存版本严格高于当前运行版本时才接管：手工安装的系统包更新后自动走新包。
+  if (!isNewerVersion(version, options.currentVersion)) return null;
+
+  const releaseRoot = path.resolve(dataDir, 'updates', 'releases', version);
+  const candidate = path.resolve(releaseRoot, pointer.entry.trim());
+  const relative = path.relative(releaseRoot, candidate);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  if (!fs.existsSync(candidate)) return null;
+
+  // 当前进程已经在热更产物里运行（或启动的就是同一入口）：不再重复拉起。
+  const currentResolved = path.resolve(options.currentEntry);
+  if (currentResolved === candidate) return null;
+  const currentRelative = path.relative(releaseRoot, currentResolved);
+  if (currentRelative !== '' && !currentRelative.startsWith('..') && !path.isAbsolute(currentRelative)) {
+    return null;
+  }
+  return { entry: candidate, version };
 }
 
 /**
@@ -276,11 +368,16 @@ function resolveLaunchEntry(
     if (
       pointer.mode === 'portable' &&
       typeof pointer.version === 'string' &&
-      pointer.version.trim() &&
+      parseSemver(pointer.version.trim()) &&
       typeof pointer.entry === 'string' &&
       pointer.entry.trim()
     ) {
-      const candidate = path.join(dataDir, 'updates', 'releases', pointer.version.trim(), pointer.entry.trim());
+      const releaseRoot = path.resolve(dataDir, 'updates', 'releases', pointer.version.trim());
+      const candidate = path.resolve(releaseRoot, pointer.entry.trim());
+      const relative = path.relative(releaseRoot, candidate);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+        return { entry: fallbackEntry, fromStagedRelease: false };
+      }
       if (fs.existsSync(candidate)) return { entry: candidate, fromStagedRelease: true };
     }
   } catch {
@@ -321,6 +418,63 @@ function buildRestartArgs(argv: string[]): string[] {
   return result;
 }
 
+/**
+ * 启动引导：系统快捷方式 / `/usr/bin/cardradar` 永远执行基础安装里的 cli.js，
+ * 这里在真正启动前无缝切换到已热更的版本，让用户下次点图标就进入新版本。
+ *
+ * 子进程通过 `CARDRADAR_BOOTSTRAPPED=1` 防死循环，并携带基础安装入口 / 版本，
+ * 供更新引擎写入版本指针、实现零拷贝回滚。
+ */
+async function bootstrapStagedRelease(
+  parsed: ParsedArgs,
+  dataDir: string,
+  currentVersion: string,
+): Promise<void> {
+  const currentEntry = resolveCurrentEntry();
+  const target = resolveStagedBootstrapTarget({
+    dataDir,
+    currentVersion,
+    currentEntry,
+    env: process.env,
+    disableStaged: parsed['no-staged-release'] === true,
+  });
+  if (!target) return;
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    [BOOTSTRAPPED_ENV]: '1',
+    [BASE_ENTRY_ENV]: currentEntry,
+    [BASE_VERSION_ENV]: currentVersion,
+  };
+  const passthrough = process.argv.slice(2);
+  const child = /\.exe$/i.test(target.entry)
+    ? spawn(target.entry, passthrough, { stdio: 'inherit', env })
+    : spawn(process.execPath, [target.entry, ...passthrough], { stdio: 'inherit', env });
+  const forward = (signal: NodeJS.Signals): void => {
+    try {
+      child.kill(signal);
+    } catch {
+      // 子进程可能已经退出。
+    }
+  };
+  process.on('SIGINT', () => forward('SIGINT'));
+  process.on('SIGTERM', () => forward('SIGTERM'));
+  console.log(`[desktop] 检测到已热更新版本 ${target.version}，正在进入新版本…`);
+
+  const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | null>(
+    (resolve) => {
+      child.once('error', () => resolve(null));
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    },
+  );
+  if (!outcome) {
+    // 拉起失败：继续用当前基础安装启动，不影响用户使用。
+    console.error('[desktop] 拉起热更新版本失败，回退到当前安装版本');
+    return;
+  }
+  process.exit(outcome.code ?? (outcome.signal ? 1 : 0));
+}
+
 const HELP_TEXT = `CardRadar 本地桌面端
 
 用法:
@@ -332,6 +486,7 @@ const HELP_TEXT = `CardRadar 本地桌面端
   --data-dir <dir>     本地数据目录（默认 ~/.cardradar）
   --update-url <url>   客户端更新清单地址（默认 <cloud>/api/client/latest，国内镜像优先）
   --no-update-check    关闭后台自动检查更新（仍可在工作台手动检查）
+  --no-staged-release  跳过启动时自动进入已热更新版本（排错用）
   --sync               启动时先从云端同步公开快照
   --open               启动后自动打开本地工作台（优先 Chrome/Edge 独立应用窗口）
   --browser            配合 --open 使用：强制用系统默认浏览器的普通标签页打开
@@ -345,6 +500,7 @@ const HELP_TEXT = `CardRadar 本地桌面端
   pnpm desktop --open --browser
   pnpm desktop --update-url=https://cardradar.cc/api/client/latest
   pnpm desktop --no-update-check
+  pnpm desktop --no-staged-release
 `;
 
 function expandHome(value: string): string {
@@ -744,13 +900,28 @@ if (isCliEntrypoint()) {
     console.log(HELP_TEXT);
     process.exit(0);
   }
-  if (args.version) {
-    console.log(readVersion());
-    process.exit(0);
-  }
 }
 
 async function main(): Promise<void> {
+  const dataDir =
+    typeof args['data-dir'] === 'string'
+      ? expandHome(args['data-dir'])
+      : process.env.CARDRADAR_DATA_DIR
+        ? expandHome(process.env.CARDRADAR_DATA_DIR)
+        : path.join(os.homedir(), '.cardradar');
+  const currentVersion = readVersion();
+  activeDataDir = dataDir;
+
+  // 系统快捷方式 / /usr/bin/cardradar 固定执行基础安装的 cli.js：
+  // 在 --version、单实例协商与运行时创建之前先切到已热更新版本。
+  if (isCliEntrypoint()) {
+    await bootstrapStagedRelease(args, dataDir, currentVersion);
+    if (args.version) {
+      console.log(currentVersion);
+      process.exit(0);
+    }
+  }
+
   const portValue =
     typeof args.port === 'string'
       ? Number(args.port)
@@ -765,20 +936,11 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const dataDir =
-    typeof args['data-dir'] === 'string'
-      ? expandHome(args['data-dir'])
-      : process.env.CARDRADAR_DATA_DIR
-        ? expandHome(process.env.CARDRADAR_DATA_DIR)
-        : path.join(os.homedir(), '.cardradar');
-
   // 一键更新后的平滑重启：沿用同一个本机 Token，已打开的工作台页面无需重新输入。
   const restartToken = readRestartToken();
   let restartHandler: (() => Promise<void>) | null = null;
   let shutdownHandler: (() => Promise<void>) | null = null;
   let shuttingDown = false;
-  const currentVersion = readVersion();
-  activeDataDir = dataDir;
 
   /**
    * 单实例协商：必须在抢 `profile.lock` / 监听端口**之前**完成。
@@ -1035,11 +1197,25 @@ async function main(): Promise<void> {
       removeRuntimeState(dataDir, process.pid);
     }
     try {
-      const fallbackEntry = resolveCliEntry();
+      // 当前进程若已在热更版本里运行，基础安装入口由启动引导通过环境变量传入。
+      const baseEntryEnv = (process.env[BASE_ENTRY_ENV] ?? '').trim();
+      const fallbackEntry =
+        baseEntryEnv && fs.existsSync(baseEntryEnv) ? path.resolve(baseEntryEnv) : resolveCliEntry();
       const target = resolveLaunchEntry(runtime.dataDir, fallbackEntry);
       const passthrough = buildRestartArgs(process.argv.slice(2));
       // 开发态（tsx 直接跑 .ts）需要带上 --import tsx 才能拉起新进程。
-      const env = { ...process.env, [RESTART_TOKEN_ENV]: runtime.authToken };
+      const env: NodeJS.ProcessEnv = { ...process.env, [RESTART_TOKEN_ENV]: runtime.authToken };
+      // 新进程必须重新做一次启动检查（否则会误跳过已热更新版本 / 基础安装的切换）。
+      delete env[BOOTSTRAPPED_ENV];
+      if (target.fromStagedRelease) {
+        env[BASE_ENTRY_ENV] = fallbackEntry;
+        // 连续热更（0.1.5 → 0.1.6 → 0.1.7）时基础版本必须始终是最初的系统安装版本。
+        const inheritedBaseVersion = (process.env[BASE_VERSION_ENV] ?? '').trim();
+        env[BASE_VERSION_ENV] =
+          inheritedBaseVersion && parseSemver(inheritedBaseVersion)
+            ? inheritedBaseVersion
+            : currentVersion;
+      }
       const child = /\.(exe)$/i.test(target.entry)
         ? spawn(target.entry, passthrough, { detached: true, stdio: 'ignore', env })
         : spawn(

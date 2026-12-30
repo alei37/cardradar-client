@@ -31,6 +31,7 @@ import {
   readRuntimeState,
   removeRuntimeState,
   resolveAppRoot,
+  resolveStagedBootstrapTarget,
   writeRuntimeState,
   type RuntimeState,
 } from '../apps/desktop/src/cli.ts';
@@ -3668,6 +3669,145 @@ test('desktop CLI resolveAppRoot only accepts cardradar / cardradar-client packa
     fs.writeFileSync(path.join(valid, 'package.json'), JSON.stringify({ name: 'cardradar-client' }));
     const validEntry = path.join(valid, 'apps', 'desktop', 'dist', 'cli.js');
     assert.equal(resolveAppRoot(validEntry), valid);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop CLI resolveAppRoot recognizes packaged install layout without a root package.json', () => {
+  const dir = tmpDir();
+  try {
+    const installRoot = path.join(dir, 'opt', 'cardradar-client');
+    const entry = path.join(installRoot, 'app', 'apps', 'desktop', 'dist', 'cli.js');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.mkdirSync(path.join(installRoot, 'runtime'), { recursive: true });
+    fs.writeFileSync(
+      path.join(installRoot, 'cardradar-portable.json'),
+      JSON.stringify({ product: 'CardRadar', packageName: 'cardradar-client', version: '0.1.0' }),
+    );
+    fs.writeFileSync(entry, '// packaged cli\n');
+    assert.equal(fs.existsSync(path.join(installRoot, 'package.json')), false, '发行包根目录没有 package.json');
+    assert.equal(resolveAppRoot(entry), installRoot, '发行安装包必须识别为安装根而不是 cwd');
+
+    const manifest: ClientReleaseManifest = {
+      version: '0.2.0',
+      tag: 'v0.2.0',
+      channel: 'stable',
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      notes: [],
+      releaseUrl: 'https://github.com/alei37/cardradar-client/releases/tag/v0.2.0',
+      assets: [
+        {
+          platform: 'linux-x64',
+          filename: 'cardradar-0.2.0.tar.gz',
+          url: 'https://github.com/alei37/cardradar-client/releases/download/v0.2.0/cardradar-0.2.0.tar.gz',
+          sha256: 'a'.repeat(64),
+          size: 1024,
+        },
+      ],
+    };
+    const updater = new ClientUpdater({
+      appRoot: resolveAppRoot(entry),
+      dataDir: path.join(dir, 'data'),
+      currentVersion: '0.1.0',
+      platform: 'linux',
+      arch: 'x64',
+    });
+    assert.equal(updater.isPortableInstall(), true);
+    assert.equal(updater.detectMode(manifest), 'portable', '/opt 安装布局必须支持一键热更');
+
+    // tar.gz 解压后的便携发行目录：packageName 为 cardradar 的 portable.json 同样必须识别。
+    const variantRoot = path.join(dir, 'Downloads', 'CardRadar');
+    const variantEntry = path.join(variantRoot, 'app', 'apps', 'desktop', 'dist', 'cli.js');
+    fs.mkdirSync(path.dirname(variantEntry), { recursive: true });
+    fs.writeFileSync(
+      path.join(variantRoot, 'portable.json'),
+      JSON.stringify({ product: 'CardRadar', packageName: 'cardradar' }),
+    );
+    fs.writeFileSync(variantEntry, '// portable tar.gz cli\n');
+    assert.equal(resolveAppRoot(variantEntry), variantRoot);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop CLI resolveStagedBootstrapTarget: newer staged release takes over, no downgrade, no recursion, no traversal', () => {
+  const dir = tmpDir();
+  try {
+    const dataDir = path.join(dir, 'data');
+    const releaseRoot = path.join(dataDir, 'updates', 'releases', '0.2.0');
+    const stagedEntry = path.join(releaseRoot, 'app', 'apps', 'desktop', 'dist', 'cli.js');
+    fs.mkdirSync(path.dirname(stagedEntry), { recursive: true });
+    fs.writeFileSync(stagedEntry, '// staged 0.2.0\n');
+    const pointerPath = path.join(dataDir, 'updates', 'current.json');
+    const writePointer = (value: unknown): void => {
+      fs.writeFileSync(pointerPath, JSON.stringify(value));
+    };
+    const baseEntry = path.join(dir, 'opt', 'cardradar-client', 'app', 'apps', 'desktop', 'dist', 'cli.js');
+    fs.mkdirSync(path.dirname(baseEntry), { recursive: true });
+    fs.writeFileSync(baseEntry, '// base 0.1.0\n');
+
+    // 1) 新版本接管：0.2.0 > 0.1.0，拉起暂存目录里的入口。
+    writePointer({ mode: 'portable', version: '0.2.0', entry: 'app/apps/desktop/dist/cli.js' });
+    assert.deepEqual(
+      resolveStagedBootstrapTarget({ dataDir, currentVersion: '0.1.0', currentEntry: baseEntry, env: {} }),
+      { entry: stagedEntry, version: '0.2.0' },
+    );
+
+    // 2) 用户手工安装了更高版本的系统包：绝不倒退到旧的热更版本。
+    assert.equal(
+      resolveStagedBootstrapTarget({ dataDir, currentVersion: '0.3.0', currentEntry: baseEntry, env: {} }),
+      null,
+    );
+
+    // 3) 已由启动引导拉起的子进程 / 显式关闭：防死循环。
+    assert.equal(
+      resolveStagedBootstrapTarget({
+        dataDir,
+        currentVersion: '0.1.0',
+        currentEntry: baseEntry,
+        env: { CARDRADAR_BOOTSTRAPPED: '1' },
+      }),
+      null,
+    );
+    assert.equal(
+      resolveStagedBootstrapTarget({
+        dataDir,
+        currentVersion: '0.1.0',
+        currentEntry: baseEntry,
+        env: {},
+        disableStaged: true,
+      }),
+      null,
+    );
+    // 当前进程已经在同一份热更产物里：不再拉起。
+    assert.equal(
+      resolveStagedBootstrapTarget({ dataDir, currentVersion: '0.1.0', currentEntry: stagedEntry, env: {} }),
+      null,
+    );
+
+    // 4) 路径穿越：相对 ../ 与绝对路径都必须拒绝。
+    writePointer({ mode: 'portable', version: '0.2.0', entry: '../../../../etc/passwd' });
+    assert.equal(
+      resolveStagedBootstrapTarget({ dataDir, currentVersion: '0.1.0', currentEntry: baseEntry, env: {} }),
+      null,
+    );
+    writePointer({ mode: 'portable', version: '0.2.0', entry: '/etc/passwd' });
+    assert.equal(
+      resolveStagedBootstrapTarget({ dataDir, currentVersion: '0.1.0', currentEntry: baseEntry, env: {} }),
+      null,
+    );
+    // 非法版本 / 非 portable 指针也不接管。
+    writePointer({ mode: 'portable', version: 'not-a-version', entry: 'app/apps/desktop/dist/cli.js' });
+    assert.equal(
+      resolveStagedBootstrapTarget({ dataDir, currentVersion: '0.1.0', currentEntry: baseEntry, env: {} }),
+      null,
+    );
+    writePointer({ mode: 'git', version: '0.2.0', entry: 'app/apps/desktop/dist/cli.js' });
+    assert.equal(
+      resolveStagedBootstrapTarget({ dataDir, currentVersion: '0.1.0', currentEntry: baseEntry, env: {} }),
+      null,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

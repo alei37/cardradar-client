@@ -1433,6 +1433,38 @@ test('更新检查：APK 资产地址只接受 https，明文 http 产物与镜�
   assert.equal(normalized?.assets[0]?.url.startsWith('https://'), true);
 });
 
+test('更新检查：镜像与原始地址分离为 downloadUrl / fallbackUrl，无镜像时 fallbackUrl 缺省', async () => {
+  const mirrored = await checkMobileUpdate({
+    currentVersion: '0.1.0',
+    fetchImpl: async () => response(200, releaseManifest('0.2.0')),
+  });
+  assert.equal(mirrored.ok, true);
+  if (!mirrored.ok) return;
+  assert.equal(mirrored.downloadUrl, 'https://cardradar.cc/dl/cardradar-0.2.0.apk');
+  assert.equal(
+    mirrored.fallbackUrl,
+    'https://github.com/alei37/cardradar-client/releases/download/v0.2.0/cardradar-0.2.0.apk',
+  );
+  assert.equal(mirrored.mirrorPreferred, true);
+
+  const noMirrorManifest = releaseManifest('0.2.0');
+  const noMirrorAssets = noMirrorManifest.assets as Array<Record<string, unknown>>;
+  noMirrorAssets[0] = { ...noMirrorAssets[0] };
+  delete noMirrorAssets[0].mirrorUrl;
+  const noMirror = await checkMobileUpdate({
+    currentVersion: '0.1.0',
+    fetchImpl: async () => response(200, noMirrorManifest),
+  });
+  assert.equal(noMirror.ok, true);
+  if (!noMirror.ok) return;
+  assert.equal(noMirror.fallbackUrl, undefined);
+  assert.equal(
+    noMirror.downloadUrl,
+    'https://github.com/alei37/cardradar-client/releases/download/v0.2.0/cardradar-0.2.0.apk',
+  );
+  assert.equal(noMirror.mirrorPreferred, false);
+});
+
 // ---------------------------------------------------------------------------
 // 7. Android 跨层契约回归（只做静态契约断言，不启动 Gradle / 设备）
 // ---------------------------------------------------------------------------
@@ -1596,6 +1628,43 @@ test('原生契约：AndroidManifest 关闭备份并禁止明文流量', () => {
   assert.match(manifest, /android:allowBackup="false"/);
   assert.equal(/android:allowBackup="true"/.test(manifest), false);
   assert.match(manifest, /android:usesCleartextTraffic="false"/);
+});
+
+test('原生契约：AppUpdaterBridge 安装权限、缓存目录、主线程注册与下载安装约束齐全', () => {
+  const manifest = readRepoFile('apps/mobile/android/app/src/main/AndroidManifest.xml');
+  assert.match(manifest, /<uses-permission android:name="android\.permission\.REQUEST_INSTALL_PACKAGES" \/>/);
+
+  const filePaths = readRepoFile('apps/mobile/android/app/src/main/res/xml/file_paths.xml');
+  assert.match(filePaths, /<external-path name="my_images" path="\." \/>/);
+  assert.match(filePaths, /<cache-path name="my_cache_images" path="\." \/>/);
+  assert.match(filePaths, /<cache-path name="apk_updates" path="updates\/" \/>/);
+
+  const activity = nativeSource('MainActivity.kt');
+  assert.match(
+    activity,
+    /registerPlugin\(AppUpdaterPlugin::class\.java\)\s*\n\s*super\.onCreate\(savedInstanceState\)/,
+    'AppUpdaterPlugin 必须在 super.onCreate 之前注册',
+  );
+
+  const plugin = nativeSource('AppUpdaterPlugin.kt');
+  assert.match(plugin, /@CapacitorPlugin\(name = "AppUpdaterBridge"\)/);
+  assert.match(plugin, /Executors\.newSingleThreadExecutor\(\)/);
+  assert.match(plugin, /AtomicBoolean\(false\)/);
+  assert.match(plugin, /handleOnDestroy\(\)[\s\S]{0,80}?downloadExecutor\.shutdown\(\)/);
+  assert.match(plugin, /EVENT_PROGRESS = "updateProgress"/);
+  assert.match(plugin, /notifyListeners\(EVENT_PROGRESS, payload\)/);
+  assert.match(plugin, /context\.packageManager\.canRequestPackageInstalls\(\)/);
+  assert.match(plugin, /MAX_APK_BYTES = 80L \* 1024L \* 1024L/);
+  assert.match(plugin, /MAX_REDIRECTS = 4/);
+  assert.match(plugin, /REDIRECT_CODES = setOf\(301, 302, 303, 307, 308\)/);
+  assert.match(plugin, /MessageDigest\.getInstance\("SHA-256"\)/);
+  assert.match(plugin, /\$\{target\.name\}\.part/);
+  assert.match(plugin, /Settings\.ACTION_MANAGE_UNKNOWN_APP_SOURCES/);
+  assert.match(plugin, /FileProvider\.getUriForFile\(/);
+  assert.match(plugin, /"application\/vnd\.android\.package-archive"/);
+  assert.match(plugin, /payload\.put\("status", "permission_required"\)/);
+  assert.match(plugin, /payload\.put\("status", "installer_launched"\)/);
+  assert.match(plugin, /runOnUiThread \{ notifyListeners/, '进度与安装器回调必须切回主线程');
 });
 
 test('原生契约：PriceWatchWorker / PriceWatchPlugin 默认云端地址与 SSRF 校验不回退', () => {

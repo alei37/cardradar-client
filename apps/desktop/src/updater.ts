@@ -53,6 +53,7 @@ export const DEFAULT_ENTRY_CANDIDATES = [
   'cardradar.exe',
   'CardRadar.exe',
   'bin/cardradar.js',
+  'app/apps/desktop/dist/cli.js',
 ] as const;
 
 /**
@@ -217,6 +218,10 @@ export interface PortableVersionPointer {
   entry: string;
   mode: 'portable' | 'git';
   appliedAt: string;
+  /** 基础安装（系统包 / 便携发行目录）的版本，用于零拷贝回滚。 */
+  baseVersion?: string | null;
+  /** 基础安装入口的绝对路径（或相对安装根的路径），回滚时直接拉起它。 */
+  baseEntry?: string | null;
 }
 
 /** 内部更新异常：带可审计错误码与中文原因。 */
@@ -738,6 +743,12 @@ export class ClientUpdater {
       entry: record.entry.trim(),
       mode: record.mode === 'git' ? 'git' : 'portable',
       appliedAt: typeof record.appliedAt === 'string' ? record.appliedAt : this.now().toISOString(),
+      baseVersion:
+        typeof record.baseVersion === 'string' && record.baseVersion.trim()
+          ? record.baseVersion.trim()
+          : null,
+      baseEntry:
+        typeof record.baseEntry === 'string' && record.baseEntry.trim() ? record.baseEntry.trim() : null,
     };
   }
 
@@ -775,11 +786,58 @@ export class ClientUpdater {
       lastError: persisted.lastError,
       latest,
       rollbackAvailable:
-        (pointer?.mode === 'portable' && pointer.previousVersion != null) ||
+        this.isPortableRollbackReady(pointer) ||
         persisted.previousRef != null ||
         persisted.previousVersion != null,
       previousVersion,
     };
+  }
+
+  /** 解析基础安装入口：绝对路径直接用，相对路径按安装根解析；必须仍指向真实文件。 */
+  private resolveBaseEntryPath(raw: string | null | undefined): string | null {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (!value) return null;
+    const candidate = path.isAbsolute(value) ? value : path.resolve(this.appRoot, value);
+    try {
+      return fs.statSync(candidate).isFile() ? candidate : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 路径是否位于 `<dataDir>/updates/releases` 之内（用于区分基础安装与暂存版本）。 */
+  private isInsideReleasesDir(candidate: string): boolean {
+    const relative = path.relative(this.releasesDir, path.resolve(candidate));
+    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+  }
+
+  /**
+   * 基础安装是否依赖 node_modules 才能启动。
+   *
+   * 发行包把运行依赖放在 `<root>/node_modules`（便携更新版）或 `<root>/app/node_modules`
+   * （deb / tar.gz / 安装器）；回滚快照会跳过 node_modules，因此这类安装绝不能生成快照副本。
+   */
+  private baseInstallHasNodeModules(): boolean {
+    const candidates = [
+      path.join(this.appRoot, 'node_modules'),
+      path.join(this.appRoot, 'app', 'node_modules'),
+    ];
+    return candidates.some((dir) => {
+      try {
+        return fs.statSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  /** 指针是否真的可回滚：本地快照完整，或基础安装版本匹配且基础入口仍然存在。 */
+  private isPortableRollbackReady(pointer: PortableVersionPointer | null): boolean {
+    if (!pointer || pointer.mode !== 'portable' || !pointer.previousVersion) return false;
+    if (this.hasReleaseEntry(pointer.previousVersion)) return true;
+    const baseVersion = pointer.baseVersion ? normalizeUpdateVersion(pointer.baseVersion) : null;
+    if (!baseVersion || baseVersion !== normalizeUpdateVersion(pointer.previousVersion)) return false;
+    return this.resolveBaseEntryPath(pointer.baseEntry) !== null;
   }
 
   // ---------------------------------------------------------------------------
@@ -824,11 +882,16 @@ export class ClientUpdater {
   isPortableInstall(): boolean {
     if (this.portableRoot) return true;
     const markers = ['portable.json', 'cardradar-portable.json', '.cardradar-portable'];
-    for (const marker of markers) {
-      try {
-        if (fs.existsSync(path.join(this.appRoot, marker))) return true;
-      } catch {
-        // 继续探测。
+    // 发行目录结构是 <installRoot>/app/apps/...：入口可能被解析到 app 子目录，向上再兜底一层。
+    const markerDirs = [this.appRoot];
+    if (path.basename(this.appRoot) === 'app') markerDirs.push(path.dirname(this.appRoot));
+    for (const dir of markerDirs) {
+      for (const marker of markers) {
+        try {
+          if (fs.existsSync(path.join(dir, marker))) return true;
+        } catch {
+          // 继续探测。
+        }
       }
     }
     if (/portable/i.test(path.basename(this.appRoot))) return true;
@@ -1126,9 +1189,24 @@ export class ClientUpdater {
       if (normalizeUpdateVersion(previousVersion) === normalizeUpdateVersion(manifest.version)) {
         previousVersion = pointerBefore?.previousVersion ?? null;
       }
+      const baseVersion = this.resolveBaseVersion();
+      const baseEntry = this.resolveBaseEntry();
       if (previousVersion && !this.hasReleaseEntry(previousVersion)) {
-        // 首次从本地安装升级：把当前安装目录快照到 releases/<旧版本>，保证「秒回滚」真的可用。
-        this.snapshotCurrentInstall(previousVersion);
+        // 首次从基础安装目录（/opt/cardradar-client、便携发行目录）升级时，快照会跳过
+        // node_modules，是个残缺副本；基础安装仍完整驻留磁盘，直接走零拷贝回滚即可。
+        const baseInstallStaysOnDisk =
+          baseEntry !== null &&
+          !this.isInsideReleasesDir(baseEntry) &&
+          normalizeUpdateVersion(previousVersion) === normalizeUpdateVersion(baseVersion) &&
+          this.baseInstallHasNodeModules();
+        if (!baseInstallStaysOnDisk) {
+          // 多代热更：把上一代暂存版本快照到 releases/<旧版本>，保证「秒回滚」真的可用。
+          this.snapshotCurrentInstall(previousVersion);
+        } else {
+          this.logger(
+            `[updater] 基础安装目录仍完整（${baseEntry}），跳过 ${previousVersion} 的本地快照，回滚走零拷贝`,
+          );
+        }
       }
       this.phase = 'applying';
       this.progressPercent = 85;
@@ -1139,6 +1217,8 @@ export class ClientUpdater {
         entry,
         mode: 'portable',
         appliedAt: this.now().toISOString(),
+        baseVersion,
+        baseEntry,
       });
       this.writePersistedState({
         previousVersion,
@@ -1186,7 +1266,16 @@ export class ClientUpdater {
     if (this.hasReleaseEntry(version)) return true;
     if (!resolveEntryFile(this.appRoot, this.entryCandidates)) return false;
 
-    const excluded = new Set(['node_modules', '.git', '.pnpm-store', 'coverage', 'logs', 'updates']);
+    // runtime 是 ~90MB 的内嵌 Node：绝不复制进回滚快照。
+    const excluded = new Set([
+      'node_modules',
+      '.git',
+      '.pnpm-store',
+      'coverage',
+      'logs',
+      'updates',
+      'runtime',
+    ]);
     const maxBytes = 150 * 1024 * 1024;
     let total = 0;
     const measure = (dir: string): boolean => {
@@ -1231,6 +1320,28 @@ export class ClientUpdater {
       );
       rmQuiet(target);
       return false;
+    }
+  }
+
+  /**
+   * 基础安装版本：启动引导拉起的进程会带 `CARDRADAR_BASE_VERSION`（系统包 / 便携发行版），
+   * 否则当前运行版本就是基础安装版本。
+   */
+  private resolveBaseVersion(): string {
+    const fromEnv = (process.env.CARDRADAR_BASE_VERSION ?? '').trim();
+    if (fromEnv && parseSemver(fromEnv)) return normalizeUpdateVersion(fromEnv);
+    return normalizeUpdateVersion(this.currentVersion);
+  }
+
+  /** 基础安装入口：优先启动引导传入的绝对路径，否则取当前安装目录里的入口文件。 */
+  private resolveBaseEntry(): string | null {
+    const fromEnv = this.resolveBaseEntryPath(process.env.CARDRADAR_BASE_ENTRY);
+    if (fromEnv) return fromEnv;
+    try {
+      const relative = resolveEntryFile(this.appRoot, this.entryCandidates);
+      return relative ? path.resolve(this.appRoot, relative) : null;
+    } catch {
+      return null;
     }
   }
 
@@ -1626,6 +1737,40 @@ export class ClientUpdater {
           entry = null;
         }
         if (!entry) {
+          // 零拷贝回滚：首次从只读系统安装目录 / 便携发行目录升级时本地没有快照，
+          // 只要基础安装版本匹配且基础入口仍然存在，移除指针即可回到基础安装目录。
+          const baseVersionMatches =
+            pointer.baseVersion != null &&
+            normalizeUpdateVersion(pointer.baseVersion) === normalizeUpdateVersion(portableTarget);
+          const baseEntryPath =
+            !fs.existsSync(targetDir) && baseVersionMatches
+              ? this.resolveBaseEntryPath(pointer.baseEntry)
+              : null;
+          if (baseEntryPath) {
+            try {
+              fs.rmSync(this.pointerPath, { force: true });
+            } catch (error) {
+              throw new UpdaterError(
+                'ROLLBACK_UNAVAILABLE',
+                `移除热更新指针失败，无法回滚到基础安装：${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              );
+            }
+            this.writePersistedState({ previousVersion: null, mode: 'portable', lastError: null });
+            this.phase = 'ready_restart';
+            this.progressPercent = 100;
+            this.message = `已回滚到基础安装版本 ${portableTarget}，重启后生效`;
+            this.logger(`[updater] 便携版零拷贝回滚：${pointer.version} -> 基础安装 ${portableTarget}`);
+            return {
+              ok: true,
+              mode: 'portable',
+              version: portableTarget,
+              message: this.message,
+              requiresRestart: true,
+              rolledBack: true,
+            };
+          }
           throw new UpdaterError(
             'ROLLBACK_UNAVAILABLE',
             `上一个版本 ${portableTarget} 的本地副本不完整，无法秒回滚；请重新检查更新`,
@@ -1638,6 +1783,8 @@ export class ClientUpdater {
           entry,
           mode: 'portable',
           appliedAt: this.now().toISOString(),
+          baseVersion: pointer.baseVersion ?? null,
+          baseEntry: pointer.baseEntry ?? null,
         });
         this.writePersistedState({ previousVersion: current, mode: 'portable', lastError: null });
         this.phase = 'ready_restart';

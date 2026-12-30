@@ -29,6 +29,7 @@ import {
   type MobileTheme,
 } from '../core/storage.ts';
 import type { MobileUpdateCheckResult, MobileUpdateInfo } from '../core/updater.ts';
+import type { UpdateInstallState } from '../bridge/native.ts';
 import type {
   MobileCollectionItem,
   MobileCollectionStatus,
@@ -53,6 +54,28 @@ import {
 
 type CollectionFilter = 'all' | MobileCollectionStatus;
 
+/** 与顶部更新条同口径的按钮文案。 */
+function installButtonLabel(state: UpdateInstallState): string {
+  switch (state.phase) {
+    case 'downloading':
+      return `下载中 ${state.percent}%`;
+    case 'verifying':
+      return '校验中…';
+    case 'installing':
+      return '打开安装器…';
+    case 'permission_required':
+      return '继续安装';
+    case 'error':
+      return '重试下载并安装';
+    default:
+      return '一键下载并安装';
+  }
+}
+
+function isInstallBusy(state: UpdateInstallState): boolean {
+  return state.phase === 'downloading' || state.phase === 'verifying';
+}
+
 const FILTERS: ReadonlyArray<{ key: CollectionFilter; label: string }> = [
   { key: 'all', label: '全部' },
   { key: 'playing', label: '在玩' },
@@ -73,6 +96,9 @@ export interface CabinetViewProps {
   onCollectionChange: (items: MobileCollectionItem[]) => Promise<void>;
   onReload: () => Promise<void>;
   onCheckUpdate: () => Promise<MobileUpdateCheckResult | null>;
+  updateInstallState: UpdateInstallState;
+  /** 原生 Android 下为 App 内一键安装；浏览器预览为 null，降级为直链下载。 */
+  onInstallUpdate: (() => Promise<void>) | null;
   notify: NoticeHandler;
 }
 
@@ -88,6 +114,8 @@ export function CabinetView({
   onCollectionChange,
   onReload,
   onCheckUpdate,
+  updateInstallState,
+  onInstallUpdate,
   notify,
 }: CabinetViewProps) {
   const [filter, setFilter] = useState<CollectionFilter>('all');
@@ -223,7 +251,7 @@ export function CabinetView({
         return;
       }
       if (result.updateAvailable) {
-        notify(`发现新版本 v${result.latestVersion}，可在顶部更新条下载`, 'warn');
+        notify(`发现新版本 v${result.latestVersion}，可在顶部更新条一键下载并安装`, 'warn');
       } else {
         notify(`已是最新版本 v${APP_VERSION}`, 'ok');
       }
@@ -478,13 +506,36 @@ export function CabinetView({
               {updateBusy ? '检查中…' : '检查新版本'}
             </button>
             {updateInfo ? (
+              onInstallUpdate ? (
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={isInstallBusy(updateInstallState)}
+                  onClick={() => void onInstallUpdate()}
+                >
+                  <CloudDownload size={16} aria-hidden="true" />
+                  {installButtonLabel(updateInstallState)}
+                </button>
+              ) : (
+                <a
+                  className="button button-primary"
+                  href={updateInfo.downloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  下载新版 APK
+                </a>
+              )
+            ) : null}
+            {updateInfo ? (
               <a
-                className="button button-primary"
-                href={updateInfo.downloadUrl}
+                className="button button-quiet"
+                href={updateInfo.releaseUrl}
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                下载新版 APK
+                发布说明
+                <ExternalLink size={14} aria-hidden="true" />
               </a>
             ) : null}
           </div>
@@ -492,6 +543,9 @@ export function CabinetView({
             <p className="field-hint is-ok">
               {updateInfo.mirrorPreferred ? '优先国内镜像' : 'GitHub Release'} · {updateInfo.filename}
             </p>
+          ) : null}
+          {updateInfo && onInstallUpdate && updateInstallState.message ? (
+            <p className="field-hint">{updateInstallState.message}</p>
           ) : null}
         </div>
 

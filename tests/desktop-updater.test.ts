@@ -961,3 +961,281 @@ test('云端分层响应 { available, manifest } 兼容：available=false 视为
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+interface SystemInstallFixture {
+  root: string;
+  installRoot: string;
+  dataDir: string;
+  entry: string;
+  pointerPath: string;
+}
+
+/**
+ * 模拟 .deb 安装后的 `/opt/cardradar-client`：
+ * 只有 `cardradar-portable.json` + `app/apps/desktop/dist/cli.js`，根目录没有 package.json。
+ */
+function makeSystemInstallFixture(): SystemInstallFixture {
+  const root = tmpDir();
+  const installRoot = path.join(root, 'opt', 'cardradar-client');
+  const entry = path.join(installRoot, 'app', 'apps', 'desktop', 'dist', 'cli.js');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.mkdirSync(path.join(installRoot, 'runtime'), { recursive: true });
+  fs.writeFileSync(
+    path.join(installRoot, 'cardradar-portable.json'),
+    JSON.stringify({ product: 'CardRadar', packageName: 'cardradar-client', version: '0.1.0' }),
+  );
+  fs.writeFileSync(entry, '// system install 0.1.0\n');
+  // 真实发行包把运行依赖放在 app/node_modules；回滚快照会跳过它，故首次升级必须走零拷贝。
+  fs.mkdirSync(path.join(installRoot, 'app', 'node_modules', '@cardradar', 'shared'), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(installRoot, 'app', 'node_modules', '@cardradar', 'shared', 'index.js'),
+    'export const version = "0.1.0";\n',
+  );
+  fs.writeFileSync(path.join(installRoot, 'runtime', 'node'), 'embedded-node-placeholder');
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  return { root, installRoot, dataDir, entry, pointerPath: path.join(dataDir, 'updates', 'current.json') };
+}
+
+/** 发行安装包：解压后仍是 `<root>/cardradar-portable.json` + `app/apps/desktop/dist/cli.js`。 */
+function makeSystemBundle(version = '0.2.0'): Buffer {
+  return buildStoredZip([
+    {
+      name: 'cardradar-portable.json',
+      data: JSON.stringify({ product: 'CardRadar', packageName: 'cardradar-client', version }),
+    },
+    { name: 'app/apps/desktop/dist/cli.js', data: `// CardRadar ${version}\n` },
+  ]);
+}
+
+function makeSystemManifest(bundle: Buffer): ClientReleaseManifest {
+  return makeManifest({
+    assets: [
+      {
+        platform: 'portable-bundle',
+        filename: 'cardradar-0.2.0.zip',
+        url: GITHUB_ASSET_URL,
+        sha256: sha256Hex(bundle),
+        size: bundle.length,
+      },
+    ],
+  });
+}
+
+function chmodTree(root: string, directoryMode: number): void {
+  const walk = (dir: string): void => {
+    try {
+      fs.chmodSync(dir, directoryMode);
+    } catch {
+      // 忽略：仅用于测试夹具的权限模拟。
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of entries) {
+      const absolute = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        walk(absolute);
+        continue;
+      }
+      try {
+        fs.chmodSync(absolute, directoryMode === 0o555 ? 0o444 : 0o644);
+      } catch {
+        // 同上。
+      }
+    }
+  };
+  walk(root);
+}
+
+function snapshotTree(root: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (dir: string): void => {
+    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+      const absolute = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        walk(absolute);
+        continue;
+      }
+      if (!item.isFile()) continue;
+      out[path.relative(root, absolute)] = sha256Hex(fs.readFileSync(absolute));
+    }
+  };
+  walk(root);
+  return out;
+}
+
+test('只读系统安装目录（/opt/cardradar-client 布局）一键更新只写数据目录，rollback 回到基础安装版本', async () => {
+  const fixture = makeSystemInstallFixture();
+  try {
+    // 模拟 root 所有的系统安装目录：当前用户没有写权限。
+    chmodTree(fixture.installRoot, 0o555);
+    const before = snapshotTree(fixture.installRoot);
+
+    const bundle = makeSystemBundle();
+    const manifest = makeSystemManifest(bundle);
+    const { fetchImpl } = makeFetch((url) => {
+      if (url === 'https://cardradar.cc/api/client/latest') return jsonResponse(manifest);
+      return new Response(bundle, { status: 200 });
+    });
+    const updater = new ClientUpdater({
+      appRoot: fixture.installRoot,
+      dataDir: fixture.dataDir,
+      cloudApiBase: 'https://cardradar.cc',
+      currentVersion: '0.1.0',
+      fetchImpl,
+      platform: 'linux',
+      arch: 'x64',
+    });
+
+    await updater.checkForUpdate();
+    assert.equal(updater.getState().mode, 'portable', '发行安装包必须识别为便携模式');
+    const applied = await updater.applyUpdate({ confirmedByUser: true, restart: false });
+    assert.equal(applied.ok, true, applied.message);
+    assert.equal(applied.mode, 'portable');
+    assert.equal(applied.version, '0.2.0');
+    assert.equal(applied.requiresRestart, true);
+
+    const releaseEntry = path.join(
+      fixture.dataDir,
+      'updates',
+      'releases',
+      '0.2.0',
+      'app',
+      'apps',
+      'desktop',
+      'dist',
+      'cli.js',
+    );
+    assert.equal(fs.existsSync(releaseEntry), true, '新版本必须解压到数据目录');
+    assert.match(fs.readFileSync(releaseEntry, 'utf8'), /CardRadar 0\.2\.0/);
+    // 基础安装目录一个字节都不许变（只读目录写入本来也会失败）。
+    assert.deepEqual(snapshotTree(fixture.installRoot), before);
+
+    const pointer = JSON.parse(fs.readFileSync(fixture.pointerPath, 'utf8')) as {
+      baseVersion: string;
+      baseEntry: string;
+    };
+    assert.equal(pointer.baseVersion, '0.1.0');
+    assert.equal(pointer.baseEntry, fixture.entry, '必须记录基础安装入口，供零拷贝回滚使用');
+
+    const rolled = await updater.rollback();
+    assert.equal(rolled.ok, true, rolled.message);
+    assert.equal(rolled.mode, 'portable');
+    assert.equal(rolled.version, '0.1.0');
+    assert.equal(rolled.requiresRestart, true);
+    assert.equal(rolled.rolledBack, true);
+    // 有本地快照时切回快照；没有快照时移除指针回到基础安装。两种路径都必须回到 0.1.0。
+    if (fs.existsSync(fixture.pointerPath)) {
+      const after = JSON.parse(fs.readFileSync(fixture.pointerPath, 'utf8')) as { version: string };
+      assert.equal(after.version, '0.1.0');
+    }
+  } finally {
+    chmodTree(fixture.installRoot, 0o755);
+    chmodTree(fixture.dataDir, 0o755);
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('基础安装没有本地快照时 rollback 直接移除版本指针（零拷贝回到系统安装版）', async () => {
+  const fixture = makeSystemInstallFixture();
+  try {
+    chmodTree(fixture.installRoot, 0o555);
+    const bundle = makeSystemBundle();
+    const manifest = makeSystemManifest(bundle);
+    const { fetchImpl } = makeFetch((url) => {
+      if (url === 'https://cardradar.cc/api/client/latest') return jsonResponse(manifest);
+      return new Response(bundle, { status: 200 });
+    });
+    const updater = new ClientUpdater({
+      appRoot: fixture.installRoot,
+      dataDir: fixture.dataDir,
+      cloudApiBase: 'https://cardradar.cc',
+      currentVersion: '0.1.0',
+      fetchImpl,
+      platform: 'linux',
+      arch: 'x64',
+    });
+    await updater.checkForUpdate();
+    assert.equal((await updater.applyUpdate({ confirmedByUser: true, restart: false })).ok, true);
+
+    // 模拟本地回滚快照缺失（只读系统包本来就可以直接回到 /opt）。
+    const snapshotDir = path.join(fixture.dataDir, 'updates', 'releases', '0.1.0');
+    chmodTree(snapshotDir, 0o755);
+    fs.rmSync(snapshotDir, { recursive: true, force: true });
+
+    const rolled = await updater.rollback();
+    assert.equal(rolled.ok, true, rolled.message);
+    assert.equal(rolled.mode, 'portable');
+    assert.equal(rolled.version, '0.1.0');
+    assert.equal(rolled.requiresRestart, true);
+    assert.equal(rolled.rolledBack, true);
+    assert.equal(fs.existsSync(fixture.pointerPath), false, '零拷贝回滚后必须移除 current.json');
+    assert.equal(updater.getState().rollbackAvailable, false, '回滚后状态必须与新指针一致');
+  } finally {
+    chmodTree(fixture.installRoot, 0o755);
+    chmodTree(fixture.dataDir, 0o755);
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('基础安装目录可写时首次热更也不生成残缺快照，rollback 零拷贝回到基础版本', async () => {
+  // 可写的基础安装目录（便携发行版 / 用户有权修改的 /opt）：快照会跳过 node_modules，
+  // 必须直接走零拷贝回滚，绝不能把残缺副本留在 releases/<baseVersion> 里。
+  const fixture = makeSystemInstallFixture();
+  try {
+    const bundle = makeSystemBundle();
+    const manifest = makeSystemManifest(bundle);
+    const { fetchImpl } = makeFetch((url) => {
+      if (url === 'https://cardradar.cc/api/client/latest') return jsonResponse(manifest);
+      return new Response(bundle, { status: 200 });
+    });
+    const updater = new ClientUpdater({
+      appRoot: fixture.installRoot,
+      dataDir: fixture.dataDir,
+      cloudApiBase: 'https://cardradar.cc',
+      currentVersion: '0.1.0',
+      fetchImpl,
+      platform: 'linux',
+      arch: 'x64',
+    });
+    await updater.checkForUpdate();
+    const applied = await updater.applyUpdate({ confirmedByUser: true, restart: false });
+    assert.equal(applied.ok, true, applied.message);
+    assert.equal(applied.version, '0.2.0');
+    assert.equal(
+      fs.existsSync(path.join(fixture.dataDir, 'updates', 'releases', '0.1.0')),
+      false,
+      '基础安装仍完整驻留磁盘时不得生成跳过 node_modules 的残缺回滚快照',
+    );
+    assert.equal(
+      fs.existsSync(path.join(fixture.dataDir, 'updates', 'releases', '0.2.0')),
+      true,
+      '新版本仍必须解压到数据目录',
+    );
+
+    const pointer = JSON.parse(fs.readFileSync(fixture.pointerPath, 'utf8')) as {
+      baseVersion: string;
+      baseEntry: string;
+    };
+    assert.equal(pointer.baseVersion, '0.1.0');
+    assert.equal(pointer.baseEntry, fixture.entry);
+    assert.equal(updater.getState().rollbackAvailable, true, '零拷贝回滚点必须被识别为可回滚');
+
+    const rolled = await updater.rollback();
+    assert.equal(rolled.ok, true, rolled.message);
+    assert.equal(rolled.mode, 'portable');
+    assert.equal(rolled.version, '0.1.0');
+    assert.equal(rolled.requiresRestart, true);
+    assert.equal(rolled.rolledBack, true);
+    assert.equal(fs.existsSync(fixture.pointerPath), false, '零拷贝回滚必须移除 current.json');
+    assert.equal(updater.getState().rollbackAvailable, false);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});

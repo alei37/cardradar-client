@@ -2,4 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
+    <!-- AppUpdaterBridge 下载并校验后的 APK 缓存目录（cacheDir/updates/）。 -->
+    <cache-path name="apk_updates" path="updates/" />
 </paths>

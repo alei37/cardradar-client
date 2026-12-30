@@ -5,8 +5,9 @@
  * 保证 Web 预览不抛异常、不白屏；原生侧只负责打开拼多多页面、读取会话状态与后台
  * 通知调度，付款 / 下单 / 加购等能力在原生插件里同样不存在。
  */
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { sendWebhookNotification, validateWebhookUrl } from '../core/alerts.ts';
+import type { MobileUpdateInfo } from '../core/updater.ts';
 import type { MobileAlertConfig, MobileAlertHit } from '../core/types.ts';
 
 /** 后台盯价默认云端地址（与 Android 侧 `PriceWatchWorker.DEFAULT_CLOUD_URL` 逐字一致）。 */
@@ -114,8 +115,85 @@ export interface PriceWatchBridgePlugin {
   getStatus(): Promise<PriceWatchStatus>;
 }
 
+/** App 内更新流程的进度阶段（与 `AppUpdaterPlugin.kt` 的 `updateProgress` 载荷一致）。 */
+export type AppUpdaterPhase = 'downloading' | 'verifying' | 'installing';
+
+/** 原生下载安装进度事件。 */
+export interface AppUpdaterProgress {
+  phase: AppUpdaterPhase;
+  /** 0–100；拿不到 `Content-Length` 时下载阶段保持 0。 */
+  percent: number;
+  bytesReceived: number;
+  totalBytes: number;
+  /** 本次是否使用国内镜像地址下载。 */
+  usedMirror: boolean;
+  message: string;
+}
+
+/** 原生安装结果状态。 */
+export type AppUpdaterInstallStatus =
+  | 'installer_launched'
+  | 'permission_required'
+  | 'browser_fallback'
+  | 'error';
+
+/** 与 `AppUpdaterPlugin.kt` 的 `downloadAndInstall` 返回值逐字对齐。 */
+export interface AppUpdaterInstallResult {
+  ok: boolean;
+  status: AppUpdaterInstallStatus;
+  message: string;
+  usedMirror?: boolean;
+  /** 是否直接复用了已校验的缓存安装包。 */
+  cached?: boolean;
+}
+
+/** `downloadAndInstallApk` 需要的更新信息子集；直接传 `MobileUpdateInfo` 即可。 */
+export type AppUpdaterInstallTarget = Pick<
+  MobileUpdateInfo,
+  'downloadUrl' | 'fallbackUrl' | 'sha256' | 'filename' | 'latestVersion'
+>;
+
+/** UI 层一键安装状态（App 与收藏柜设置页共享）。 */
+export type UpdateInstallPhase =
+  | 'idle'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'permission_required'
+  | 'error';
+
+export interface UpdateInstallState {
+  phase: UpdateInstallPhase;
+  /** 0–100；非下载阶段保持当前进度或 100。 */
+  percent: number;
+  message: string;
+}
+
+export const INITIAL_UPDATE_INSTALL_STATE: UpdateInstallState = {
+  phase: 'idle',
+  percent: 0,
+  message: '',
+};
+
+export interface AppUpdaterBridgePlugin {
+  canInstallPackages(): Promise<{ canInstall: boolean; apiLevel: number; message: string }>;
+  downloadAndInstall(options: {
+    url: string;
+    fallbackUrl?: string;
+    sha256: string;
+    filename: string;
+    version: string;
+  }): Promise<AppUpdaterInstallResult>;
+  addListener(
+    eventName: 'updateProgress',
+    listener: (progress: AppUpdaterProgress) => void,
+  ): Promise<PluginListenerHandle>;
+  removeAllListeners(): Promise<void>;
+}
+
 const PddWebViewBridge = registerPlugin<PddWebViewBridgePlugin>('PddWebViewBridge');
 const PriceWatchBridge = registerPlugin<PriceWatchBridgePlugin>('PriceWatchBridge');
+const AppUpdaterBridge = registerPlugin<AppUpdaterBridgePlugin>('AppUpdaterBridge');
 
 // ---------------------------------------------------------------------------
 // 2. 降级工具
@@ -388,4 +466,67 @@ export async function testPriceWatchWebhook(
     status: result.status,
     message: result.error ?? '测试推送失败',
   };
+}
+
+// ---------------------------------------------------------------------------
+// 5. App 内一键下载并安装更新
+// ---------------------------------------------------------------------------
+
+/**
+ * 在 App 内下载 APK、实时回传进度、校验 SHA-256 并唤起系统安装器。
+ *
+ * - 原生 Android：订阅 `updateProgress` 后调用 `AppUpdaterBridge.downloadAndInstall`，
+ *   无论成功失败都在 `finally` 里移除监听句柄，避免内存泄漏与重复回调；
+ * - 浏览器预览：没有原生实现，返回 `browser_fallback`，由 UI 降级为直链下载。
+ *
+ * 原生侧会先尝试 `downloadUrl`（国内镜像优先），失败后按需自动切到 `fallbackUrl`
+ * （GitHub Release），并复用已通过 SHA-256 校验的缓存安装包。
+ */
+export async function downloadAndInstallApk(
+  info: AppUpdaterInstallTarget,
+  onProgress?: (progress: AppUpdaterProgress) => void,
+): Promise<AppUpdaterInstallResult> {
+  if (!isNativeApp()) {
+    return { ok: false, status: 'browser_fallback', message: WEB_PREVIEW_NOTICE };
+  }
+
+  let handle: PluginListenerHandle | null = null;
+  try {
+    if (onProgress) {
+      handle = await AppUpdaterBridge.addListener('updateProgress', (progress) => {
+        onProgress(progress);
+      });
+    }
+    const options: {
+      url: string;
+      fallbackUrl?: string;
+      sha256: string;
+      filename: string;
+      version: string;
+    } = {
+      url: info.downloadUrl,
+      sha256: info.sha256,
+      filename: info.filename,
+      version: info.latestVersion,
+    };
+    // 只有与主地址不同的回退地址才透传给原生，避免重复下载同一个地址。
+    if (info.fallbackUrl && info.fallbackUrl !== info.downloadUrl) {
+      options.fallbackUrl = info.fallbackUrl;
+    }
+    return await AppUpdaterBridge.downloadAndInstall(options);
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'error',
+      message: `下载安装包失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    if (handle) {
+      try {
+        await handle.remove();
+      } catch {
+        // 移除监听失败不影响下载结果，下一次调用会重新订阅。
+      }
+    }
+  }
 }
