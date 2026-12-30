@@ -10,3 +10,9 @@ logs/
 .env
 .env.*
 .DS_Store
+.gradle/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks

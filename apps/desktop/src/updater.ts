@@ -55,6 +55,58 @@ export const DEFAULT_ENTRY_CANDIDATES = [
   'bin/cardradar.js',
 ] as const;
 
+/**
+ * 更新请求的瞬时网络重试节奏：最多 3 次尝试（首试 + 2 次重试），退避 300ms / 900ms。
+ *
+ * 只用于清单检查与网络异常；下载侧本身已有「镜像 → GitHub Releases」回退链，
+ * 再对同一地址原地重试会把失败等待放大三倍，所以下载默认不重试 5xx。
+ */
+export const UPDATE_RETRY_DELAYS_MS: readonly number[] = [0, 300, 900];
+
+/** 可重试的临时网关错误（GitHub / 镜像反代抖动）。 */
+function isTransientStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+/**
+ * 瞬时网络异常判定：`fetch failed` / `TypeError` / 超时 / DNS 抖动 / 连接被重置。
+ */
+function isTransientNetworkFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof TypeError) return true;
+  if (error instanceof Error) {
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') return true;
+    if (
+      /fetch failed|network|timed?\s?out|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up/i.test(
+        error.message,
+      )
+    ) {
+      return true;
+    }
+    if (error.cause) return isTransientNetworkFailure(error.cause);
+  }
+  return false;
+}
+
+/** 网络异常的可读细节：带上底层 cause，方便用户判断是不是代理 / 网络问题。 */
+function describeNetworkFailure(error: unknown): string {
+  if (error instanceof Error) {
+    const cause =
+      error.cause instanceof Error && error.cause.message ? `（${error.cause.message}）` : '';
+    const message = error.message?.trim() || '网络请求失败';
+    return `${message}${cause}`;
+  }
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  return '网络请求失败';
+}
+
+function waitMs(ms: number): Promise<void> {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 /** 允许的更新错误码（可审计：路由 / 工作台直接展示对应中文原因）。 */
 export type UpdateErrorCode =
   | 'INVALID_MANIFEST'
@@ -844,6 +896,8 @@ export class ClientUpdater {
         headers,
         timeoutMs: 20_000,
         maxRedirects: 3,
+        // 清单检查：瞬时网络异常 + 临时 502/503/504 都短退避重试，避免一次抖动就报「检查更新失败」。
+        retryTransientStatus: true,
       });
 
       const checkedAt = this.now().toISOString();
@@ -1232,6 +1286,8 @@ export class ClientUpdater {
       },
       timeoutMs: 120_000,
       maxRedirects: 4,
+      // 网络异常仍会自动重试；5xx 不在原地重试，交给上层「镜像 → GitHub」回退链。
+      retryTransientStatus: false,
     });
     if (!response.ok) {
       throw new UpdaterError('DOWNLOAD_FAILED', `下载失败（HTTP ${response.status}）`);
@@ -1302,19 +1358,73 @@ export class ClientUpdater {
   /** 手动跟随重定向：每一跳都重新做白名单校验，杜绝「公开地址跳到内网」。 */
   private async fetchWithSafeRedirects(
     url: string,
-    options: { headers: Record<string, string>; timeoutMs: number; maxRedirects: number },
+    options: {
+      headers: Record<string, string>;
+      timeoutMs: number;
+      maxRedirects: number;
+      /**
+       * 是否对临时 502/503/504 原地重试。清单检查开启；下载关闭（下载已有
+       * 镜像 → GitHub 的回退链，原地重试会把失败等待放大三倍）。
+       */
+      retryTransientStatus?: boolean;
+      /** 覆盖重试节奏（毫秒，长度 = 最多尝试次数）；默认 `UPDATE_RETRY_DELAYS_MS`。 */
+      retryDelaysMs?: readonly number[];
+    },
   ): Promise<{ response: Response; finalUrl: string }> {
     let current = url;
     for (let hop = 0; hop <= options.maxRedirects; hop += 1) {
       if (!isSafeUpdateUrl(current, this.cloudApiBase)) {
         throw new UpdaterError('UNSAFE_URL', `重定向目标不在允许范围内：${current}`);
       }
-      const response = (await this.fetchImpl(current, {
-        method: 'GET',
-        headers: options.headers,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(options.timeoutMs),
-      })) as unknown as Response;
+      const delays = options.retryDelaysMs ?? UPDATE_RETRY_DELAYS_MS;
+      const attempts = Math.max(1, delays.length);
+      let response: Response | null = null;
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        await waitMs(delays[attempt] ?? 0);
+        try {
+          const attemptResponse = (await this.fetchImpl(current, {
+            method: 'GET',
+            headers: options.headers,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(options.timeoutMs),
+          })) as unknown as Response;
+          if (
+            options.retryTransientStatus === true &&
+            isTransientStatus(attemptResponse.status) &&
+            attempt < attempts - 1
+          ) {
+            lastError = new UpdaterError(
+              'DOWNLOAD_FAILED',
+              `云端暂时不可用（HTTP ${attemptResponse.status}）`,
+            );
+            try {
+              await (
+                attemptResponse as unknown as { body?: { cancel?: () => Promise<void> } }
+              ).body?.cancel?.();
+            } catch {
+              // 取消响应体失败不影响重试。
+            }
+            continue;
+          }
+          response = attemptResponse;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (attempt === attempts - 1 || !isTransientNetworkFailure(error)) {
+            throw new UpdaterError(
+              'DOWNLOAD_FAILED',
+              `更新请求失败：${describeNetworkFailure(error)}。如开启代理或网络波动请稍后重试`,
+            );
+          }
+        }
+      }
+      if (!response) {
+        throw new UpdaterError(
+          'DOWNLOAD_FAILED',
+          `更新请求失败：${describeNetworkFailure(lastError)}。如开启代理或网络波动请稍后重试`,
+        );
+      }
       // 只有 301/302/303/307/308 是重定向；304 Not Modified 必须原样交给上层判断。
       if (response.status === 301 || response.status === 302 || response.status === 303 || response.status === 307 || response.status === 308) {
         const location = response.headers.get('location');
@@ -1344,7 +1454,10 @@ export class ClientUpdater {
 
   private async runPnpm(args: string[], timeoutMs = 900_000): Promise<string> {
     const binary = this.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-    const result = await this.execFileImpl(binary, args, { cwd: this.appRoot, timeoutMs });
+    // P1-9：pnpm 生命周期脚本属于第三方代码，绝不能把本机重启 API Token 传给子进程。
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.CARDRADAR_RESTART_TOKEN;
+    const result = await this.execFileImpl(binary, args, { cwd: this.appRoot, timeoutMs, env });
     return result.stdout ?? '';
   }
 

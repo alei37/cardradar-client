@@ -24,6 +24,11 @@ import {
   type EnrichedCollectionEntry,
 } from '../apps/desktop/src/sidecar.ts';
 import { ClientUpdater } from '../apps/desktop/src/updater.ts';
+import { resolveAppRoot } from '../apps/desktop/src/cli.ts';
+import {
+  DesktopChromiumAdapter,
+  type DesktopBrowser,
+} from '../apps/desktop/src/pdd-browser-adapter.ts';
 import type { ClientReleaseManifest, ClientUpdateState } from '../packages/shared/src/index.ts';
 import { exportPublicSnapshot, ingestObservations, openDb } from '../packages/local-db/src/index.ts';
 
@@ -2335,18 +2340,32 @@ test('unified halted criteria and adapter-driven verify recovery do not abort th
     assert.equal(status.halted, true);
     assert.equal(history.halted, true);
 
-    // 人工在浏览器里完成验证：适配器自己回到 LOGGED_IN，由 poll 同步进来。
+    // P0-1：即使适配器自己回到 LOGGED_IN，claimHalted 也不能被轮询快照静默清零。
     adapter.recoverInAdapter();
     const polled = await runtime.app.request(`${baseUrl}/api/local/pdd/qr/poll`, { headers });
     assert.equal(polled.status, 200);
     const polledJson = (await polled.json()) as { ok: boolean; session: { state: string } };
     assert.equal(polledJson.ok, true);
-    assert.equal(polledJson.session.state, 'LOGGED_IN');
+    assert.equal(polledJson.session.state, 'NEED_VERIFY');
 
     const afterRecovery = (await (
       await runtime.app.request(`${baseUrl}/api/local/status`, { headers })
     ).json()) as StatusJson;
-    assert.equal(afterRecovery.halted, false, '会话恢复后必须解除熔断');
+    assert.equal(afterRecovery.halted, true, '轮询快照绝不能自动解除安全验证熔断');
+    assert.equal(afterRecovery.sessionState, 'NEED_VERIFY');
+
+    // 必须由用户显式触发恢复验证。
+    const explicitResume = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/resume`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(explicitResume.status, 200);
+    const explicitlyResumed = (await (
+      await runtime.app.request(`${baseUrl}/api/local/status`, { headers })
+    ).json()) as StatusJson;
+    assert.equal(explicitlyResumed.halted, false, '显式恢复后必须解除熔断');
+    assert.notEqual(explicitlyResumed.sessionState, 'NEED_VERIFY');
 
     const resumedRun = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
       method: 'POST',
@@ -2726,4 +2745,913 @@ test('desktop runtime starts and stops the background update timer when autoChec
   }
   assert.equal(runtime.updater.backgroundChecksRunning, false, 'runtime.close() 必须停掉后台更新定时器');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('/api/local/sync 首次 fetch failed（瞬时网络异常）后自动重试成功', async () => {
+  const dir = tmpDir();
+  const snapshot = { version: 1, exportedAt: new Date().toISOString(), games: [] };
+  let calls = 0;
+  const mockFetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      // Node 的 fetch 在网络不可达时抛 TypeError('fetch failed')，底层原因挂在 cause 上。
+      const failure = new TypeError('fetch failed');
+      (failure as { cause?: unknown }).cause = new Error('getaddrinfo EAI_AGAIN cardradar.cc');
+      throw failure;
+    }
+    return new Response(JSON.stringify(snapshot), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-retry',
+    cloudApiBase: 'https://cardradar.cc',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-retry',
+    'content-type': 'application/json',
+  };
+  try {
+    const res = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200, '瞬时网络异常必须自动重试而不是直接失败');
+    const json = (await res.json()) as {
+      ok: boolean;
+      notModified: boolean;
+      imported: { games: number } | null;
+    };
+    assert.equal(json.ok, true);
+    assert.equal(json.notModified, false);
+    assert.equal(json.imported?.games, 0);
+    assert.equal(calls, 2, '首次 fetch failed 后应再请求一次');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('/api/local/sync 重复同步返回 304 notModified: true 且 imported 为 null（不报错）', async () => {
+  const dir = tmpDir();
+  const snapshot = { version: 1, exportedAt: new Date().toISOString(), games: [] };
+  const seenIfNoneMatch: string[] = [];
+  const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const header = new Headers(init?.headers).get('if-none-match');
+    seenIfNoneMatch.push(header ?? '');
+    if (header === '"snap-304"') return new Response(null, { status: 304 });
+    return new Response(JSON.stringify(snapshot), {
+      status: 200,
+      headers: { 'content-type': 'application/json', etag: '"snap-304"' },
+    });
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-304',
+    cloudApiBase: 'https://cardradar.cc',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-304',
+    'content-type': 'application/json',
+  };
+  try {
+    const first = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(first.status, 200);
+    assert.equal(seenIfNoneMatch[0], '', '首次同步不带 If-None-Match');
+
+    const second = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(second.status, 200, '304 未变化不是错误');
+    const json = (await second.json()) as {
+      ok: boolean;
+      notModified: boolean;
+      imported: unknown;
+      stats: { games: number };
+      error?: string;
+    };
+    assert.equal(seenIfNoneMatch[1], '"snap-304"');
+    assert.equal(json.ok, true);
+    assert.equal(json.notModified, true);
+    assert.equal(json.imported, null);
+    assert.equal(json.error, undefined);
+    assert.equal(typeof json.stats.games, 'number');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop wallet.json structural corruption is backed up and never 500s (P1-5)', async () => {
+  const dir = tmpDir();
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-wallet-corrupt',
+  });
+  const headers = { host: '127.0.0.1:18787', authorization: 'Bearer tok-wallet-corrupt' };
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'wallet.json'),
+      JSON.stringify({ accountLabel: '本机券包', items: { broken: true } }),
+      'utf8',
+    );
+    const statusRes = await runtime.app.request('http://127.0.0.1:18787/api/local/status', { headers });
+    assert.equal(statusRes.status, 200);
+    const status = (await statusRes.json()) as { walletCount: number };
+    assert.equal(status.walletCount, 0);
+    assert.equal(
+      fs.readdirSync(dir).filter((name) => name.startsWith('wallet.json.corrupt-')).length,
+      1,
+    );
+    assert.equal(fs.existsSync(path.join(dir, 'wallet.json')), false);
+
+    const walletRes = await runtime.app.request('http://127.0.0.1:18787/api/local/wallet', { headers });
+    assert.equal(walletRes.status, 200);
+    const wallet = (await walletRes.json()) as { accountLabel: string; items: unknown[] };
+    assert.equal(wallet.accountLabel, '本机券包');
+    assert.deepEqual(wallet.items, []);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop webhook config/test reject private, loopback and metadata targets unless allowUnsafeWebhook (P1-2)', async () => {
+  const dir = tmpDir();
+  const calls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    calls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-webhook-ssrf',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-webhook-ssrf',
+    'content-type': 'application/json',
+  };
+  try {
+    for (const badUrl of [
+      'http://127.0.0.1:18999/hook',
+      'https://127.0.0.1/hook',
+      'https://169.254.169.254/latest/meta-data',
+      'https://[::1]/hook',
+      'https://localhost./hook',
+      'https://[::ffff:7f00:1]/hook',
+      'https://[::ffff:a9fe:a9fe]/hook',
+      'https://[fc00::1]/hook',
+      'https://[fe80::1]/hook',
+      'https://[ff02::1]/hook',
+      'https://224.0.0.1/hook',
+      'https://240.0.0.1/hook',
+      'http://hooks.example.test/hook',
+    ]) {
+      const res = await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/config', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ webhookUrl: badUrl }),
+      });
+      assert.equal(res.status, 400, `${badUrl} 必须被拒绝`);
+    }
+    for (const badUrl of ['http://127.0.0.1:18999/hook', 'https://169.254.169.254/latest']) {
+      const res = await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/test', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ webhookUrl: badUrl }),
+      });
+      assert.equal(res.status, 400, `${badUrl} 测试发送必须被拒绝`);
+    }
+    assert.equal(calls.length, 0, '被拒绝的 Webhook 绝不发起请求');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const allowDir = tmpDir();
+  const allowCalls: string[] = [];
+  const allowFetch = (async (input: RequestInfo | URL) => {
+    allowCalls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
+  const allowRuntime = createDesktopRuntime({
+    dataDir: allowDir,
+    dbPath: path.join(allowDir, 'local.db'),
+    authToken: 'tok-webhook-allow',
+    fetchImpl: allowFetch,
+    allowUnsafeWebhook: true,
+  });
+  const allowHeaders = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-webhook-allow',
+    'content-type': 'application/json',
+  };
+  try {
+    const putRes = await allowRuntime.app.request(
+      'http://127.0.0.1:18787/api/local/alerts/config',
+      {
+        method: 'PUT',
+        headers: allowHeaders,
+        body: JSON.stringify({ webhookUrl: 'http://127.0.0.1:18999/hook' }),
+      },
+    );
+    assert.equal(putRes.status, 200);
+    const testRes = await allowRuntime.app.request('http://127.0.0.1:18787/api/local/alerts/test', {
+      method: 'POST',
+      headers: allowHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(testRes.status, 200);
+    assert.equal(allowCalls.length, 1);
+  } finally {
+    await allowRuntime.close();
+    fs.rmSync(allowDir, { recursive: true, force: true });
+  }
+});
+
+test('desktop sync disables automatic redirects and validates every hop against SSRF (P1-1)', async () => {
+  const dir = tmpDir();
+  const calls: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push({ url, redirect: init?.redirect });
+    if (url === 'http://127.0.0.1:18999/api/snapshot') {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'http://169.254.169.254/latest/meta-data' },
+      });
+    }
+    return new Response(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), games: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-sync-redirect',
+    cloudApiBase: 'http://127.0.0.1:18999',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-sync-redirect',
+    'content-type': 'application/json',
+  };
+  try {
+    const res = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 400);
+    const body = (await res.json()) as { error: string };
+    assert.equal(body.error, 'UNSAFE_SYNC_TARGET');
+    assert.equal(calls.length, 1, '跳向元数据地址的请求必须立即中断');
+    assert.equal(calls[0]?.redirect, 'manual', '同步请求必须禁用自动重定向');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop scheduler rebuilds its timer when checkIntervalMinutes changes (P1-6)', async () => {
+  const dir = tmpDir();
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-sched-hot',
+    alertIntervalMs: 60_000,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-sched-hot',
+    'content-type': 'application/json',
+  };
+  try {
+    const before = (await (
+      await runtime.app.request('http://127.0.0.1:18787/api/local/status', { headers })
+    ).json()) as { scheduler: { enabled: boolean; intervalMs: number } };
+    assert.equal(before.scheduler.enabled, true);
+    assert.equal(before.scheduler.intervalMs, 60_000);
+
+    const putRes = await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/config', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ checkIntervalMinutes: 5 }),
+    });
+    assert.equal(putRes.status, 200);
+    const after = (await (
+      await runtime.app.request('http://127.0.0.1:18787/api/local/status', { headers })
+    ).json()) as { scheduler: { enabled: boolean; intervalMs: number } };
+    assert.equal(after.scheduler.enabled, true);
+    assert.equal(after.scheduler.intervalMs, 5 * 60_000, '修改间隔后定时器必须立刻重建生效');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop scheduler does not overlap reentrant alert checks', async () => {
+  const dir = tmpDir();
+  let activeFetch = 0;
+  let maxActiveFetch = 0;
+  let webhookCalls = 0;
+  const mockFetch = (async () => {
+    webhookCalls += 1;
+    activeFetch += 1;
+    maxActiveFetch = Math.max(maxActiveFetch, activeFetch);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    } finally {
+      activeFetch -= 1;
+    }
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-sched-reentry',
+    alertIntervalMs: 10,
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-sched-reentry',
+    'content-type': 'application/json',
+  };
+  try {
+    insertTestGame(runtime.db, {
+      id: 'g-reentry',
+      slug: 'reentry-game',
+      titleZh: '调度重入测试游戏',
+      cardTypes: ['ns1'],
+    });
+    ingestObservations(runtime.db, [
+      {
+        goodsId: 'reentry-goods',
+        gameId: 'g-reentry',
+        title: '调度重入测试游戏 港版',
+        listPrice: 199,
+        finalPrice: 100,
+        subsidy: true,
+        verifiedSubsidy: true,
+        source: 'activity',
+        observedAt: new Date().toISOString(),
+      },
+    ]);
+    await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/config', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ webhookUrl: 'https://slow.example.test/hook' }),
+    });
+    await runtime.app.request('http://127.0.0.1:18787/api/local/wishlist', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ items: [{ slug: 'reentry-game', targetPrice: 150 }] }),
+    });
+    for (let attempt = 0; attempt < 100 && webhookCalls === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(webhookCalls, 1, '重入互斥保证通知只发送一次');
+    assert.equal(maxActiveFetch, 1, '同一时刻只允许一轮调度检查');
+  } finally {
+    runtime.stopScheduler();
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop update locks claim/run with 409 UPDATE_IN_PROGRESS and unlocks in finally (P0-3)', async () => {
+  const dir = tmpDir();
+  const { updater } = makeStubUpdater();
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  (updater as unknown as { applyUpdate: () => Promise<unknown> }).applyUpdate = async () => {
+    markStarted();
+    await gate;
+    return {
+      ok: true,
+      mode: 'portable' as const,
+      version: '0.2.0',
+      message: '更新已就绪',
+      requiresRestart: true,
+    };
+  };
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-update-claim-lock',
+    pddAdapter: new MemoryPddAdapter(),
+    updater,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const baseUrl = 'http://127.0.0.1:18787';
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-update-claim-lock',
+    'content-type': 'application/json',
+  };
+  try {
+    const applyPromise = runtime.app.request(`${baseUrl}/api/local/update/apply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    await started;
+    const blockedClaim = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(blockedClaim.status, 409);
+    const blockedBody = (await blockedClaim.json()) as { error: string; message: string };
+    assert.equal(blockedBody.error, 'UPDATE_IN_PROGRESS');
+    assert.equal(blockedBody.message, '正在执行客户端更新，请待更新完成后再领券');
+    for (const [pathname, method] of [
+      ['/api/local/pdd/qr/start', 'POST'],
+      ['/api/local/pdd/qr/poll', 'GET'],
+      ['/api/local/pdd/logout', 'POST'],
+      ['/api/local/pdd/wallet/sync', 'POST'],
+    ] as const) {
+      const res = await runtime.app.request(`${baseUrl}${pathname}`, {
+        method,
+        headers,
+        ...(method === 'POST' ? { body: JSON.stringify({}) } : {}),
+      });
+      assert.equal(res.status, 409, `${pathname} 在更新进行中必须 409`);
+      const payload = (await res.json()) as { error: { code: string } };
+      assert.equal(payload.error.code, 'UPDATE_IN_PROGRESS');
+    }
+
+    release();
+    const applyRes = await applyPromise;
+    assert.equal(applyRes.status, 200);
+    const afterUnlock = await runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entries: ['coupon_center'] }),
+    });
+    assert.equal(afterUnlock.status, 200, '更新结束后 finally 必须释放互斥锁');
+  } finally {
+    release();
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop CLI resolveAppRoot only accepts cardradar / cardradar-client package roots', () => {
+  const dir = tmpDir();
+  try {
+    const unrelated = path.join(dir, 'unrelated-repo');
+    fs.mkdirSync(path.join(unrelated, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(unrelated, 'apps', 'desktop', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(unrelated, 'package.json'), JSON.stringify({ name: 'some-other-project' }));
+    const unrelatedEntry = path.join(unrelated, 'apps', 'desktop', 'dist', 'cli.js');
+    assert.notEqual(resolveAppRoot(unrelatedEntry), unrelated, '无关 .git 仓库绝不能当成更新目标');
+
+    const valid = path.join(dir, 'cardradar-client');
+    fs.mkdirSync(path.join(valid, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(valid, 'apps', 'desktop', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(valid, 'package.json'), JSON.stringify({ name: 'cardradar-client' }));
+    const validEntry = path.join(valid, 'apps', 'desktop', 'dist', 'cli.js');
+    assert.equal(resolveAppRoot(validEntry), valid);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop claim/run reserves the PDD gate synchronously before reading a slow request body (P0-3)', async () => {
+  const dir = tmpDir();
+  const { updater, calls } = makeStubUpdater();
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-slow-claim-body',
+    pddAdapter: new MemoryPddAdapter(),
+    updater,
+    claimPolicy: { minIntervalMs: 0, maxIntervalMs: 0 },
+  });
+  const baseUrl = 'http://127.0.0.1:18787';
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-slow-claim-body',
+    'content-type': 'application/json',
+  };
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const slowBody = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      controller = streamController;
+    },
+  });
+  try {
+    const claimPromise = runtime.app.request(`${baseUrl}/api/local/pdd/claim/run`, {
+      method: 'POST',
+      headers,
+      body: slowBody,
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' });
+    // 请求体尚未到达：领券入口必须已经同步占住 pddOperationBusy + claimRunning。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    for (const pathname of ['/api/local/update/apply', '/api/local/update/rollback']) {
+      const res = await runtime.app.request(`${baseUrl}${pathname}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 409, `${pathname} 在领券慢请求体期间必须 409`);
+      const payload = (await res.json()) as { error: { code: string } };
+      assert.equal(payload.error.code, 'PDD_OPERATION_BUSY');
+    }
+    assert.equal(calls.apply, 0);
+    assert.equal(calls.rollback, 0);
+
+    controller.enqueue(new TextEncoder().encode(JSON.stringify({ entries: ['coupon_center'] })));
+    controller.close();
+    const claimRes = await claimPromise;
+    assert.equal(claimRes.status, 200);
+    assert.equal(calls.apply, 0, '被 409 拦截的更新请求不得偷偷执行');
+
+    const afterClaim = await runtime.app.request(`${baseUrl}/api/local/update/apply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(afterClaim.status, 200, '领券完成后更新必须恢复正常');
+  } finally {
+    try {
+      controller?.close();
+    } catch {
+      // 已关闭时忽略。
+    }
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop webhook delivery rejects 3xx redirects without following them (P1)', async () => {
+  const dir = tmpDir();
+  const calls: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push({ url, redirect: init?.redirect });
+    return new Response(null, {
+      status: 302,
+      headers: { location: 'https://evil.example.test/redirected' },
+    });
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-webhook-redirect',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-webhook-redirect',
+    'content-type': 'application/json',
+  };
+  try {
+    insertTestGame(runtime.db, {
+      id: 'g-webhook-redirect',
+      slug: 'webhook-redirect-game',
+      titleZh: 'Webhook 重定向测试游戏',
+      cardTypes: ['ns1'],
+    });
+    ingestObservations(runtime.db, [
+      {
+        goodsId: 'webhook-redirect-goods',
+        gameId: 'g-webhook-redirect',
+        title: 'Webhook 重定向测试游戏 港版',
+        listPrice: 199,
+        finalPrice: 100,
+        subsidy: true,
+        verifiedSubsidy: true,
+        source: 'activity',
+        observedAt: new Date().toISOString(),
+      },
+    ]);
+    await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/config', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ webhookUrl: 'https://hooks.example.test/redirect' }),
+    });
+    await runtime.app.request('http://127.0.0.1:18787/api/local/wishlist', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ items: [{ slug: 'webhook-redirect-game', targetPrice: 150 }] }),
+    });
+
+    const checkRes = await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/check', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(checkRes.status, 200);
+    const check = (await checkRes.json()) as { webhookSent: boolean; webhookError: string | null };
+    assert.equal(check.webhookSent, false);
+    assert.match(check.webhookError ?? '', /重定向/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.redirect, 'manual', '实际发送 Webhook 必须禁用自动重定向');
+
+    const testRes = await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/test', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ webhookUrl: 'https://hooks.example.test/redirect' }),
+    });
+    assert.equal(testRes.status, 400);
+    const testBody = (await testRes.json()) as { ok: boolean; status?: number; error?: string };
+    assert.equal(testBody.ok, false);
+    assert.equal(testBody.status, 302);
+    assert.match(testBody.error ?? '', /重定向/);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]?.redirect, 'manual');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop webhook and sync reject hosts whose DNS resolves to private IPs (P1)', async () => {
+  const dir = tmpDir();
+  const calls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push(url);
+    if (url.startsWith('https://good-sync.example.test')) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://bad-sync.example.test/api/snapshot' },
+      });
+    }
+    return new Response(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), games: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-dns-ssrf',
+    cloudApiBase: 'https://cardradar.cc',
+    fetchImpl: mockFetch,
+    resolveHostImpl: async (hostname) => {
+      if (hostname === 'bad-webhook.example.test') return ['127.0.0.1'];
+      if (hostname === 'bad-sync.example.test') return ['::1'];
+      return ['93.184.216.34'];
+    },
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-dns-ssrf',
+    'content-type': 'application/json',
+  };
+  try {
+    const webhookRes = await runtime.app.request('http://127.0.0.1:18787/api/local/alerts/test', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ webhookUrl: 'https://bad-webhook.example.test/hook' }),
+    });
+    assert.equal(webhookRes.status, 400);
+    const webhookBody = (await webhookRes.json()) as { ok: boolean; error?: string };
+    assert.equal(webhookBody.ok, false);
+    assert.match(webhookBody.error ?? '', /内网|回环|云元数据/);
+
+    const directSync = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ cloudApiBase: 'https://bad-sync.example.test' }),
+    });
+    assert.equal(directSync.status, 400);
+    const directSyncBody = (await directSync.json()) as { error: string };
+    assert.equal(directSyncBody.error, 'UNSAFE_SYNC_TARGET');
+
+    const redirectSync = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ cloudApiBase: 'https://good-sync.example.test' }),
+    });
+    assert.equal(redirectSync.status, 400);
+    const redirectSyncBody = (await redirectSync.json()) as { error: string };
+    assert.equal(redirectSyncBody.error, 'UNSAFE_SYNC_TARGET');
+    assert.equal(calls.length, 1, 'DNS 校验必须在发起下一跳请求前拦截');
+    assert.match(calls[0] ?? '', /^https:\/\/good-sync\.example\.test/);
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runtime.close force-kills residual chromium after browser close failure and still releases lock/db', async () => {
+  const dir = tmpDir();
+  const profileDir = path.join(dir, 'browser-profile');
+  const signals: string[] = [];
+  const fakeBrowser = {
+    async newPage(): Promise<never> {
+      throw new Error('newPage failed');
+    },
+    async cookies() {
+      return [];
+    },
+    async deleteCookie() {},
+    async close() {
+      throw new Error('browser close failed');
+    },
+    process() {
+      return {
+        pid: 424243,
+        kill: (signal?: NodeJS.Signals | string) => {
+          signals.push(String(signal ?? ''));
+          return true;
+        },
+      };
+    },
+  } as unknown as DesktopBrowser;
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: async () => fakeBrowser,
+    env: {},
+  });
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-close-kill',
+    pddAdapter: adapter,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-close-kill',
+    'content-type': 'application/json',
+  };
+  let closed = false;
+  try {
+    await runtime.lock.acquire({ waitMs: 0 });
+    assert.equal(fs.existsSync(path.join(dir, 'profile.lock')), true);
+    const startRes = await runtime.app.request('http://127.0.0.1:18787/api/local/pdd/qr/start', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(startRes.status, 200);
+    assert.deepEqual(signals, []);
+
+    await runtime.close();
+    closed = true;
+    assert.deepEqual(signals, ['SIGKILL'], 'runtime.close 必须兜底强杀残留浏览器');
+    assert.equal(fs.existsSync(path.join(dir, 'profile.lock')), false, '文件锁必须释放');
+    assert.throws(() => runtime.db.prepare('SELECT 1'), 'SQLite 必须关闭');
+  } finally {
+    if (!closed) await runtime.close().catch(() => undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runtime.close still releases lock/db and force-cleans when adapter.dispose throws', async () => {
+  const dir = tmpDir();
+  const adapter = new MemoryPddAdapter();
+  (adapter as unknown as { dispose: () => Promise<void> }).dispose = async () => {
+    throw new Error('dispose failed');
+  };
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-close-dispose-error',
+    pddAdapter: adapter,
+  });
+  let closed = false;
+  try {
+    await runtime.lock.acquire({ waitMs: 0 });
+    assert.equal(fs.existsSync(path.join(dir, 'profile.lock')), true);
+    await runtime.close();
+    closed = true;
+    assert.equal(fs.existsSync(path.join(dir, 'profile.lock')), false);
+    assert.throws(() => runtime.db.prepare('SELECT 1'));
+  } finally {
+    if (!closed) await runtime.close().catch(() => undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('/api/local/sync retries mid-stream body timeouts and reports SYNC_NETWORK_ERROR instead of INVALID_SNAPSHOT', async () => {
+  const dir = tmpDir();
+  let calls = 0;
+  const mockFetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        },
+      } as unknown as Response;
+    }
+    return new Response(
+      JSON.stringify({
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        games: [],
+        observations: [],
+        dailyBest: [],
+        eshopPrices: [],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json', etag: '"retry-ok"' } },
+    );
+  }) as unknown as typeof fetch;
+
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-sync-body-retry',
+    cloudApiBase: 'https://cardradar.cc',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-sync-body-retry',
+    'content-type': 'application/json',
+  };
+  try {
+    const okRes = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(calls, 2, '响应体读取中途超时应自动重试');
+
+    // 连续三次响应体读取超时应返回 SYNC_NETWORK_ERROR，而不是误报 INVALID_SNAPSHOT。
+    const failDir = tmpDir();
+    let failCalls = 0;
+    const alwaysTimeoutFetch = (async () => {
+      failCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        },
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const failRuntime = createDesktopRuntime({
+      dataDir: failDir,
+      dbPath: path.join(failDir, 'local.db'),
+      authToken: 'tok-sync-body-fail',
+      cloudApiBase: 'https://cardradar.cc',
+      fetchImpl: alwaysTimeoutFetch,
+    });
+    try {
+      const failRes = await failRuntime.app.request('http://127.0.0.1:18787/api/local/sync', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:18787',
+          authorization: 'Bearer tok-sync-body-fail',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(failRes.status, 502);
+      assert.equal(failCalls, 3);
+      const failJson = (await failRes.json()) as { error: string };
+      assert.equal(failJson.error, 'SYNC_NETWORK_ERROR');
+    } finally {
+      await failRuntime.close();
+      fs.rmSync(failDir, { recursive: true, force: true });
+    }
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

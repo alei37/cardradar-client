@@ -62,6 +62,25 @@ export const MEDIA_DIR = path.join(DATA_DIR, 'media');
 
 export type DB = DatabaseSync;
 
+/**
+ * 报价鲜度硬门槛（与前端「超 24 小时 · 可能变动」文案对齐）：
+ * - 超过 OFFER_MAX_AGE_MS（48 小时 / 2 天）的观测不再算当前在售：退出列表最低价、报价链接与热度统计；
+ * - 超过 OFFER_STALE_MS（24 小时）但仍在 48 小时内的观测标记 stale，提醒用户价格可能已变。
+ * 历史走势（getHistory / getOfferHistory / getDailyBestHistoryMap / getLowestHistoryMap /
+ * getObservations）与「收录以来最低」不吃这两个窗口，始终查全量观测。
+ */
+export const OFFER_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+export const OFFER_STALE_MS = 24 * 60 * 60 * 1000;
+/** 外部写入 observedAt 允许的最早时间：1 年前；更早的异常时间戳没有展示价值且会污染历史。 */
+export const OBSERVED_AT_MAX_AGE_MS = 365 * 86_400_000;
+/** 外部写入 observedAt 允许的最晚时间：当前时间后 10 分钟，容忍少量时钟漂移。 */
+export const OBSERVED_AT_MAX_FUTURE_MS = 10 * 60_000;
+
+/** 48 小时窗口的 ISO 下界：observed_at >= 该值才算「当前在售」。 */
+function offerFreshnessCutoffIso(nowMs = Date.now(), maxAgeMs = OFFER_MAX_AGE_MS): string {
+  return new Date(nowMs - maxAgeMs).toISOString();
+}
+
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -686,6 +705,26 @@ function toDate(value: string): Date {
   return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
 }
 
+/**
+ * 统一校验外部写入的 observedAt，防止未来时间（钉死错误价格）或过于久远的时间进入当前行情。
+ * - 缺省（undefined / null / 空串）按采集时刻 nowMs 处理，保持原有默认行为；
+ * - 必须可解析，且落在 [nowMs - 365 天, nowMs + 10 分钟]；
+ * - 返回规范化 ISO 字符串；异常返回 null，由调用方计入 invalid 并跳过。
+ */
+export function normalizeObservedAt(
+  raw: string | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  const absent = raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '');
+  const parsed = absent ? new Date(nowMs) : new Date(raw as string);
+  const time = parsed.getTime();
+  if (!Number.isFinite(time)) return null;
+  if (time < nowMs - OBSERVED_AT_MAX_AGE_MS || time > nowMs + OBSERVED_AT_MAX_FUTURE_MS) {
+    return null;
+  }
+  return parsed.toISOString();
+}
+
 export interface IngestResult {
   received: number;
   inserted: number;
@@ -778,7 +817,8 @@ function refreshDailyBest(db: DB, gameId: string, days?: readonly string[]): voi
 export function ingestObservations(db: DB, inputs: PriceObservationInput[]): IngestResult {
   const result: IngestResult = { received: inputs.length, inserted: 0, duplicates: 0, unmatched: 0, invalid: 0, gameIds: [] };
   const affected = new Set<string>();
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   const duplicateStmt = db.prepare(
     `SELECT id FROM price_observations
      WHERE goods_id = ? AND observed_at = ? AND source = ?
@@ -818,12 +858,12 @@ export function ingestObservations(db: DB, inputs: PriceObservationInput[]): Ing
   db.exec('BEGIN');
   try {
     for (const input of inputs) {
-      const observedDate = input.observedAt ? new Date(input.observedAt) : new Date(now);
-      if (Number.isNaN(observedDate.getTime())) {
+      const observedAt = normalizeObservedAt(input.observedAt, nowMs);
+      if (!observedAt) {
         result.invalid += 1;
         continue;
       }
-      const observedAt = observedDate.toISOString();
+      const observedDate = new Date(observedAt);
       const resolvedBefore = resolveGameIdFromCache(input.gameId, input.title, allGames, titleNeedles);
       const existingListing = listingGameStmt.get(input.goodsId) as
         | { game_id: string | null }
@@ -937,25 +977,31 @@ export const UNSPECIFIED_REGION_FILTER = '__UNSPECIFIED__';
 
 /**
  * 每个 goodsId 的当前有效报价：核实百亿补贴优先，其次按观测时间 / 自增 id 取最新。
+ * 外层与内层子查询都限制在 OFFER_MAX_AGE_MS（48 小时）内，
+ * 超过 2 天的僵尸低价不再赢走展示位与跳转链接（历史走势仍走全量观测）。
  * 相关子查询直接吃 idx_obs_goods_rank（该部分索引已按同样优先级排序），
  * 不再为全表跑一次 ROW_NUMBER() 窗口排序后再筛 `_rn = 1`。
  */
 export function latestOffers(db: DB, gameId?: string): LatestObservationRow[] {
+  const cutoff = offerFreshnessCutoffIso();
   const sql = `SELECT po.id, po.goods_id, po.game_id, po.title, po.shop_name, po.url, po.image_url,
               po.list_price, po.final_price, po.subsidy, po.verified_subsidy, po.coupon_text,
               po.source, po.region, po.edition, po.card_type, po.observed_at
        FROM price_observations po
-       WHERE po.final_price IS NOT NULL${gameId ? ' AND po.game_id = ?' : ''}
+       WHERE po.final_price IS NOT NULL
+         AND po.observed_at >= ?${gameId ? ' AND po.game_id = ?' : ''}
          AND po.id = (
            SELECT po2.id
            FROM price_observations po2
            WHERE po2.goods_id = po.goods_id
-             AND po2.final_price IS NOT NULL${gameId ? ' AND po2.game_id = ?' : ''}
+             AND po2.final_price IS NOT NULL
+             AND po2.observed_at >= ?${gameId ? ' AND po2.game_id = ?' : ''}
            ORDER BY po2.verified_subsidy DESC, po2.observed_at DESC, po2.id DESC
            LIMIT 1
          )
        ORDER BY po.final_price ASC, po.observed_at DESC`;
-  return (gameId ? db.prepare(sql).all(gameId, gameId) : db.prepare(sql).all()) as unknown as LatestObservationRow[];
+  const params = gameId ? [cutoff, gameId, cutoff, gameId] : [cutoff, cutoff];
+  return db.prepare(sql).all(...params) as unknown as LatestObservationRow[];
 }
 
 function offerFromRow(row: LatestObservationRow): ListingOffer {
@@ -1196,10 +1242,9 @@ export function getPriceSummaries(
     const best = sorted[0];
     const allRowsForGame = groupedAll.get(id) ?? rows;
     const history = historyByGame.get(id);
-    const observedAt = sourceRows.reduce(
-      (latestAt, row) => (row.observed_at > latestAt ? row.observed_at : latestAt),
-      '',
-    );
+    // 更新时间必须严格等于当前展示最低价那一条观测的采集时间，
+    // 绝不能拿其它商品（更贵、更新）的时间戳来粉饰旧低价。
+    const observedAt = best?.observed_at ?? '';
     const observedTime = Date.parse(observedAt);
     const regions = Array.from(
       new Set(allRowsForGame.map((r) => normalizeRegion(r.region)).filter((v): v is string => Boolean(v))),
@@ -1216,7 +1261,7 @@ export function getPriceSummaries(
       lowestAt: history?.lowestAt ?? null,
       observedAt: observedAt || null,
       listingCount: sourceRows.length,
-      stale: Number.isFinite(observedTime) && Date.now() - observedTime > 7 * 24 * 60 * 60 * 1000,
+      stale: Number.isFinite(observedTime) && Date.now() - observedTime > OFFER_STALE_MS,
       regions,
       cardTypes,
       hasKeyCard: cardTypes.includes('key_card'),
@@ -1358,7 +1403,8 @@ export function ingestEshopPrices(
   inputs: EshopPriceInput[],
   fxRates?: Record<string, number>,
 ): EshopIngestResult {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   const result: EshopIngestResult = { upserted: 0, historyInserted: 0, fxUpdated: 0, invalid: 0 };
   if (fxRates) result.fxUpdated = upsertFxRates(db, fxRates, 'open.er-api.com', now);
   const rateMap = getFxRateMap(db);
@@ -1396,12 +1442,12 @@ export function ingestEshopPrices(
   db.exec('BEGIN');
   try {
     for (const input of inputs) {
-      const observed = input.observedAt ? new Date(input.observedAt) : new Date(now);
-      if (Number.isNaN(observed.getTime())) {
+      const observedAt = normalizeObservedAt(input.observedAt, nowMs);
+      if (!observedAt) {
         result.invalid += 1;
         continue;
       }
-      const observedAt = observed.toISOString();
+      const observed = new Date(observedAt);
       const country = input.country.toUpperCase();
       const regularPrice = input.regularPrice ?? null;
       const discountPrice = input.discountPrice ?? null;
@@ -1635,6 +1681,8 @@ export function getHotnessSignals(db: DB): Map<string, HotnessSignals> {
     : obsColumns.has('sales')
       ? 'po.sales'
       : 'NULL';
+  // 与 latestOffers 同口径的 48 小时活跃窗口：下架超过 2 天的僵尸报价不再抬高 offerCount / 百亿补贴信号。
+  const cutoff = offerFreshnessCutoffIso();
   const rows = db
     .prepare(
       `WITH latest AS (
@@ -1643,11 +1691,13 @@ export function getHotnessSignals(db: DB): Map<string, HotnessSignals> {
                 ${salesCountExpr} AS sales_count
          FROM price_observations po
          WHERE po.final_price IS NOT NULL
+           AND po.observed_at >= ?
            AND po.id = (
              SELECT po2.id
              FROM price_observations po2
              WHERE po2.goods_id = po.goods_id
                AND po2.final_price IS NOT NULL
+               AND po2.observed_at >= ?
              ORDER BY po2.verified_subsidy DESC, po2.observed_at DESC, po2.id DESC
              LIMIT 1
            )
@@ -1686,7 +1736,7 @@ export function getHotnessSignals(db: DB): Map<string, HotnessSignals> {
        LEFT JOIN tips tp ON tp.game_id = g.id
        LEFT JOIN market mk ON mk.game_id = g.id`,
     )
-    .all() as Array<{
+    .all(cutoff, cutoff) as Array<{
     game_id: string;
     community_mentions: number;
     tip_count: number;
@@ -1808,18 +1858,15 @@ export function getVariantPriceSummaries(
           Date.parse(b.observed_at) - Date.parse(a.observed_at),
       );
       const best = sorted[0];
-      const observedAt = sourceRows.reduce(
-        (latest, row) => (row.observed_at > latest ? row.observed_at : latest),
-        '',
-      );
+      // 与 getPriceSummaries 同口径：时间戳只属于当前最低价本身。
+      const observedAt = best?.observed_at ?? '';
       const observedTime = Date.parse(observedAt);
       out[cardType] = withStackedFields({
         finalPrice: best?.final_price ?? null,
         listPrice: best?.list_price ?? null,
         observedAt: observedAt || null,
         listingCount: sourceRows.length,
-        stale:
-          Number.isFinite(observedTime) && Date.now() - observedTime > 7 * 24 * 60 * 60 * 1000,
+        stale: Number.isFinite(observedTime) && Date.now() - observedTime > OFFER_STALE_MS,
         regions: Array.from(
           new Set(
             sourceRows
@@ -2189,10 +2236,15 @@ export interface Stats {
 export function getStats(db: DB): Stats {
   const games = (db.prepare('SELECT COUNT(*) AS c FROM games').get() as { c: number }).c;
   const tracked = (db.prepare('SELECT COUNT(*) AS c FROM games WHERE tracked = 1').get() as { c: number }).c;
+  // listings 与「当前在售」同口径：只数 48 小时内有价去重 goods_id；
+  // observations / lastObservedAt 保持历史总记录与最近观测时间。
   const listings = (
-    db.prepare('SELECT COUNT(DISTINCT goods_id) AS c FROM price_observations WHERE final_price IS NOT NULL').get() as {
-      c: number;
-    }
+    db
+      .prepare(
+        `SELECT COUNT(DISTINCT goods_id) AS c FROM price_observations
+         WHERE final_price IS NOT NULL AND observed_at >= ?`,
+      )
+      .get(offerFreshnessCutoffIso()) as { c: number }
   ).c;
   const observations = (db.prepare('SELECT COUNT(*) AS c FROM price_observations').get() as { c: number }).c;
   const last = db

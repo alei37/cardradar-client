@@ -1,6 +1,6 @@
 # cardradar-client
 
-CardRadar 的本地客户端。给 Switch 和 Switch 2 玩家用，跑在自己电脑上，Windows、Linux、macOS 都有安装包。
+CardRadar 的本地客户端。给 Switch 和 Switch 2 玩家用：Windows、Linux、macOS 有桌面安装包，安卓手机有直接安装的 APK。APK 内置拼多多安全领券浏览器，心愿单降价由后台任务推送通知。
 
 线上查价站是 <https://cardradar.cc>。这个仓库只有客户端，不放站点，也不放云端。
 
@@ -19,8 +19,9 @@ CardRadar 的本地客户端。给 Switch 和 Switch 2 玩家用，跑在自己�
 | Linux 64 位 | `cardradar-client_<版本>_amd64.deb` | Debian / Ubuntu 双击安装，或者 `sudo dpkg -i <包名>`，装完应用菜单里有图标 |
 | Linux 64 位（免安装） | `cardradar-client-<版本>-linux-x64.tar.gz` | 解压后跑目录里的启动脚本 |
 | macOS Apple Silicon | `CardRadar-<版本>-macos-arm64.dmg` | 打开 dmg，把 CardRadar 拖进「应用程序」，之后照常双击打开 |
+| Android 6.0 及以上（API 23+） | `CardRadar-<版本>-android.apk` | 直接安装，内置拼多多安全领券浏览器与后台心愿单降价推送 |
 
-安装包已经自带 Node.js 22 运行时，**电脑上不用装 Node.js，也不用装 pnpm**。装完双击启动，会以独立的应用窗口打开工作台，不是浏览器标签页。扫码登录那一步仍然复用你本机已装的 Chrome 或 Edge，用无头模式起一个，二维码直接显示在工作台里。
+桌面安装包已经自带 Node.js 22 运行时，**电脑上不用装 Node.js，也不用装 pnpm**。装完双击启动，会以独立的应用窗口打开工作台，不是浏览器标签页。扫码登录那一步仍然复用你本机已装的 Chrome 或 Edge，用无头模式起一个，二维码直接显示在工作台里。Android 的 APK 不依赖 Node.js，传到手机上点开安装就行。
 
 第一次启动会在 `~/.cardradar/` 下建目录和数据库。以后有新版本，工作台顶部会提示，下载完先核对 SHA-256 再替换，支持在工作台里一键更新。
 
@@ -58,6 +59,7 @@ packages/local-db    本地 SQLite 读写
 packages/shared      公共类型和价格计算
 apps/desktop         本地服务与启动入口
 apps/client-web      工作台前端
+apps/mobile          Android 客户端（Capacitor 外壳 + Kotlin 原生桥接）
 ```
 
 这些代码你可以逐行看，也可以自己改。
@@ -98,6 +100,16 @@ pnpm package:macos    # 出 .dmg，在 macOS 上跑
 
 产物落在 `release/` 下，命名跟 Releases 里的一致。打包脚本会把 Node.js 22 运行时和构建好的工作台静态文件一起塞进包里，所以装到别的机器上不需要额外装环境。**每个平台只能在对应系统上打**，Linux 的 `.deb` 没法在 macOS 上生成。
 
+### 自己打 Android 安装包
+
+```bash
+pnpm --filter @cardradar/mobile build
+cd apps/mobile && npx cap sync android
+cd apps/mobile/android && ./gradlew assembleRelease
+```
+
+需要 JDK 21 和 Android SDK 35。本地 `./gradlew assembleRelease` 产出 `apps/mobile/android/app/build/outputs/apk/release/app-release.apk`；发布流水线会自动把它重命名为 `CardRadar-<版本>-android.apk` 再上传。仓库没配签名密钥时，Gradle 会自动用 debug 签名兜底，包照样能装。
+
 ### 常用参数
 
 | 参数 | 作用 |
@@ -119,6 +131,7 @@ pnpm package:macos    # 出 .dmg，在 macOS 上跑
 ```
 apps/desktop        本地服务和启动入口
 apps/client-web     工作台前端
+apps/mobile         Android 客户端（Capacitor 外壳与原生桥接）
 packages/pdd-core   登录、领券、会话状态机、到手价估算
 packages/local-db   本地 SQLite 读写
 packages/shared     公共类型和价格计算
@@ -131,7 +144,7 @@ tests/              离线测试
 pnpm test
 ```
 
-测试不联网，也不开浏览器。覆盖会话状态机的状态流转、领券任务的串行与上限、到手价估算、本地备份导入导出，以及本地接口对 Host、Origin、Token 的校验和备份文件里不出现凭据。更新这块也测了：清单结构校验、SHA-256 强制比对、版本号比较、下载失败和回滚流程。打包脚本的产物命名和清单字段同样有断言，改坏了跑 `pnpm test` 会先报出来。
+测试不联网，也不开浏览器。覆盖会话状态机的状态流转、领券任务的串行与上限、到手价估算、本地备份导入导出，以及本地接口对 Host、Origin、Token 的校验和备份文件里不出现凭据。更新这块也测了：清单结构校验、SHA-256 强制比对、版本号比较、下载失败和回滚流程。Android 客户端的核心层另有离线用例：叠券估算、页面安全护栏、报价时效与 APK 更新检查。打包脚本的产物命名和清单字段同样有断言，改坏了跑 `pnpm test` 会先报出来。
 
 ## 想审计的话，从这里看
 

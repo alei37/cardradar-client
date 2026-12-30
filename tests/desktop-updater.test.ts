@@ -153,6 +153,7 @@ interface RecordedCall {
   file: string;
   args: string[];
   cwd: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 function makeExec(
@@ -160,7 +161,7 @@ function makeExec(
 ): { execFileImpl: ExecFileImpl; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   const impl: ExecFileImpl = async (file, args, options) => {
-    const call = { file, args: [...args], cwd: options.cwd };
+    const call = { file, args: [...args], cwd: options.cwd, ...(options.env ? { env: options.env } : {}) };
     calls.push(call);
     const result = await handler(call);
     return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
@@ -687,7 +688,9 @@ test('Git 工作区有未提交改动时拒绝覆盖并给出中文提示', asyn
 
 test('Git 一键更新：fetch → checkout tag → install → build → 版本校验，并记录 previousRef', async () => {
   const root = tmpDir();
+  const previousRestartToken = process.env.CARDRADAR_RESTART_TOKEN;
   try {
+    process.env.CARDRADAR_RESTART_TOKEN = 'secret-local-api-token';
     const appRoot = path.join(root, 'repo');
     fs.mkdirSync(path.join(appRoot, '.git'), { recursive: true });
     fs.mkdirSync(path.join(appRoot, 'apps', 'desktop'), { recursive: true });
@@ -728,6 +731,15 @@ test('Git 一键更新：fetch → checkout tag → install → build → 版本
     assert.ok(commandLine.includes('git checkout --force v0.2.0'));
     assert.ok(commandLine.includes('pnpm install --prefer-offline'));
     assert.ok(commandLine.includes('pnpm build'));
+    const pnpmCalls = calls.filter((call) => call.file === 'pnpm');
+    assert.ok(pnpmCalls.length >= 2);
+    for (const call of pnpmCalls) {
+      assert.equal(
+        call.env?.CARDRADAR_RESTART_TOKEN,
+        undefined,
+        'pnpm install/build 子进程绝不能继承本机 API Token',
+      );
+    }
     const persisted = JSON.parse(
       fs.readFileSync(path.join(root, 'data', 'update-state.json'), 'utf8'),
     ) as { previousRef: string; mode: string };
@@ -736,6 +748,8 @@ test('Git 一键更新：fetch → checkout tag → install → build → 版本
     assert.equal(updater.getState().rollbackAvailable, true);
     assert.equal(updater.getState().previousVersion, '0.1.0');
   } finally {
+    if (previousRestartToken === undefined) delete process.env.CARDRADAR_RESTART_TOKEN;
+    else process.env.CARDRADAR_RESTART_TOKEN = previousRestartToken;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -729,6 +729,7 @@ const LINUX_LAUNCHER = [
   '# CardRadar 卡带雷达启动脚本：用包内自带 Node 运行时拉起本地工作台（不用另装 Node.js）。',
   'set -eu',
   'HERE=$(cd -- "$(dirname -- "$0")" && pwd)',
+  'export NODE_USE_ENV_PROXY="' + '$' + '{NODE_USE_ENV_PROXY:-1}"',
   'exec "$HERE/runtime/node" "$HERE/app/apps/desktop/dist/cli.js" --open "$@"',
   '',
 ].join('\n');
@@ -762,6 +763,7 @@ const WINDOWS_CMD_LAUNCHER = [
   'rem CardRadar 卡带雷达：用包内自带 Node 运行时拉起本地工作台（不用另装 Node.js）。',
   'setlocal',
   'set "HERE=%~dp0"',
+  'if not defined NODE_USE_ENV_PROXY set "NODE_USE_ENV_PROXY=1"',
   'start "" "%HERE%runtime\\node.exe" "%HERE%app\\apps\\desktop\\dist\\cli.js" --open %*',
   '',
 ].join('\r\n');
@@ -808,6 +810,7 @@ const MACOS_LAUNCHER = [
   '# CardRadar 卡带雷达：从 .app 包内拉起本地工作台。',
   'set -eu',
   'HERE=$(cd -- "$(dirname -- "$0")/../Resources" && pwd)',
+  'export NODE_USE_ENV_PROXY="' + '$' + '{NODE_USE_ENV_PROXY:-1}"',
   'exec "$HERE/runtime/node" "$HERE/app/apps/desktop/dist/cli.js" --open "$@"',
   '',
 ].join('\n');

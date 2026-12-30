@@ -4,8 +4,8 @@ export type Theme = 'light' | 'dark';
 
 const THEME_STORAGE_KEY = 'cardradar:theme';
 const LEGACY_THEME_STORAGE_KEY = 'cardradar-theme';
-const LIGHT_THEME_COLOR = '#f5f6f8';
-const DARK_THEME_COLOR = '#111318';
+const LIGHT_THEME_COLOR = '#f7f7f5';
+const DARK_THEME_COLOR = '#121417';
 
 function readThemePreference(): Theme {
   if (typeof window === 'undefined') return 'light';

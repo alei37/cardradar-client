@@ -10,11 +10,13 @@ import {
   buildMaskedAccountLabel,
   detectVerificationPage,
   findBrowserExecutable,
+  forceKillDesktopBrowsers,
   isSafeFreeClaimButton,
   isUnsafeClaimButton,
   parseCouponCardsFromText,
   type BrowserLauncher,
   type DesktopBrowser,
+  type DesktopBrowserProcess,
   type DesktopBrowserCookie,
   type DesktopBrowserLaunchOptions,
   type DesktopElementHandle,
@@ -37,6 +39,8 @@ interface FakeClickEffect {
   cardSelector?: string;
   cardText?: string;
   bodyText?: string;
+  /** 模拟真实 XHR / toast 延迟出现（毫秒）。 */
+  delayMs?: number;
 }
 
 class FakeFrame {
@@ -55,6 +59,20 @@ class FakePage implements DesktopPage {
   urlValue = 'about:blank';
   bodyText = '';
   qrBase64: string | null = 'ZmFrZS1xci1wbmc=';
+  /** 页面上是否已经渲染出二维码（模拟「手机登录」页签下 `imgs: []`）。 */
+  qrVisible = true;
+  /** 页面上「扫码登录」页签的文案（空字符串表示没有这个页签）。 */
+  qrTabLabel = '扫码登录';
+  /** 点击「扫码登录」页签的次数（由真实 DOM 切换函数触发）。 */
+  qrTabClicks = 0;
+  /** 模拟 `handle.screenshot()` 不可用。 */
+  screenshotFails = false;
+  /** 二维码 `<img src>` 的 data URL（截图失败时的兜底来源）。 */
+  qrImageSrc: string | null = null;
+  /** 模拟 `handle.boundingBox()`；null 表示假 handle 不实现该方法。 */
+  qrBox: { width: number; height: number } | null = null;
+  /** 记录 `setViewport` 调用，验证移动端视口。 */
+  viewportCalls: Array<{ width: number; height: number; deviceScaleFactor?: number }> = [];
   couponCards: string[] = [];
   candidates: FakeClaimCandidate[] = [];
   price: { listPrice: number | null; subsidyPrice: number | null; variantKey: string | null } | null = null;
@@ -90,6 +108,17 @@ class FakePage implements DesktopPage {
 
   async evaluate<T>(fn: (...args: any[]) => T | Promise<T>, ..._args: any[]): Promise<T> {
     const name = (fn as { name?: string }).name;
+    // 二维码页签切换 / data URL 兜底读取：用真实函数跑在假 DOM 上，验证的是生产代码本身。
+    if (name === 'cardradarSwitchToQrLoginTab' || name === 'cardradarExtractQrDataUrl') {
+      const holder = globalThis as unknown as { document?: unknown };
+      const previous = holder.document;
+      holder.document = this.buildFakeDocument();
+      try {
+        return (await fn(..._args)) as T;
+      } finally {
+        holder.document = previous;
+      }
+    }
     let value: unknown = undefined;
     if (name === 'cardradarReadBodyText') value = this.bodyText;
     else if (name === 'cardradarCollectCouponCards') value = this.couponCards;
@@ -100,23 +129,79 @@ class FakePage implements DesktopPage {
     return value as T;
   }
 
+  /** 极简假 DOM：只提供二维码页签与二维码 `<img>` 两种节点。 */
+  buildFakeDocument(): { querySelectorAll(selector: string): unknown[] } {
+    const nodes: unknown[] = [];
+    if (this.qrTabLabel) {
+      nodes.push({
+        tagName: 'SPAN',
+        innerText: this.qrTabLabel,
+        textContent: this.qrTabLabel,
+        children: [],
+        getBoundingClientRect: () => ({ width: 64, height: 24 }),
+        click: () => {
+          this.qrTabClicks += 1;
+          this.qrVisible = true;
+        },
+      });
+    }
+    if (this.qrVisible && this.qrImageSrc) {
+      const src = this.qrImageSrc;
+      nodes.push({
+        tagName: 'IMG',
+        children: [],
+        naturalWidth: 196,
+        naturalHeight: 196,
+        getAttribute: (attribute: string) => (attribute === 'src' ? src : null),
+      });
+    }
+    return {
+      querySelectorAll: (_selector: string) => nodes,
+    };
+  }
+
   async $(_selector: string): Promise<DesktopElementHandle | null> {
-    if (this.qrBase64 === null) return null;
-    return { screenshot: async () => this.qrBase64 ?? '' };
+    if (this.qrBase64 === null || !this.qrVisible) return null;
+    const handle: DesktopElementHandle = {
+      screenshot: async () => {
+        if (this.screenshotFails) throw new Error('Node is either not clickable or not an HTMLElement');
+        return this.qrBase64 ?? '';
+      },
+    };
+    if (this.qrBox) {
+      const box = this.qrBox;
+      handle.boundingBox = async () => box;
+    }
+    return handle;
   }
 
   async click(selector: string): Promise<void> {
     this.clicks.push(selector);
     const effect = this.clickEffects[selector];
     if (!effect) return;
-    if (effect.buttonText !== undefined) this.elementTexts[selector] = effect.buttonText;
-    if (effect.cardSelector && effect.cardText !== undefined) {
-      this.elementTexts[effect.cardSelector] = effect.cardText;
+    const apply = () => {
+      if (effect.buttonText !== undefined) this.elementTexts[selector] = effect.buttonText;
+      if (effect.cardSelector && effect.cardText !== undefined) {
+        this.elementTexts[effect.cardSelector] = effect.cardText;
+      }
+      if (effect.bodyText !== undefined) this.bodyText = effect.bodyText;
+    };
+    if (effect.delayMs && effect.delayMs > 0) {
+      setTimeout(apply, effect.delayMs);
+      return;
     }
-    if (effect.bodyText !== undefined) this.bodyText = effect.bodyText;
+    apply();
   }
 
   setDefaultTimeout(_timeout: number): void {}
+
+  async setViewport(viewport: {
+    width: number;
+    height: number;
+    deviceScaleFactor?: number;
+  }): Promise<void> {
+    this.viewportCalls.push(viewport);
+  }
 
   async close(): Promise<void> {
     this.closed = true;
@@ -141,6 +226,12 @@ class FakeBrowser implements DesktopBrowser {
   deletedCookieNames: string[] = [];
   closed = false;
   failCookies = false;
+  closeFails = false;
+  processChild: DesktopBrowserProcess | null = null;
+
+  process(): DesktopBrowserProcess | null {
+    return this.processChild;
+  }
 
   async newPage(): Promise<DesktopPage> {
     return this.page;
@@ -161,6 +252,7 @@ class FakeBrowser implements DesktopBrowser {
   }
 
   async close(): Promise<void> {
+    if (this.closeFails) throw new Error('browser close failed');
     this.closed = true;
   }
 }
@@ -321,11 +413,23 @@ test('detectVerificationPage recognizes verification URLs and texts', () => {
     needVerify: false,
     reason: null,
   });
-  // “验证码登录”是登录方式，不应误判为需要人工完成验证码。
+  // “验证码登录”与登录页短信按钮（发送/获取/短信验证码）是正常登录入口，不应误判为风控图形验证码。
   assert.deepEqual(detectVerificationPage('https://mobile.yangkeduo.com/', '验证码登录'), {
     needVerify: false,
     reason: null,
   });
+  assert.deepEqual(
+    detectVerificationPage(
+      'https://mobile.yangkeduo.com/login.html',
+      '手机登录\n扫码登录\n发送验证码\n登录\n返回',
+    ),
+    { needVerify: false, reason: null },
+  );
+  assert.deepEqual(
+    detectVerificationPage('https://mobile.yangkeduo.com/login.html', '获取验证码 / 重新发送验证码 / 短信验证码'),
+    { needVerify: false, reason: null },
+  );
+  assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/login.html', '请输入图形验证码').reason, 'captcha');
   // P0-3 第一层：覆盖 /verify、/captcha、/risk 三类路由。
   assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/verify.html', '').needVerify, true);
   assert.equal(detectVerificationPage('https://mobile.yangkeduo.com/verify.html', '').reason, 'risk_control');
@@ -436,6 +540,26 @@ test('parseCouponCardsFromText parses thresholds, percent discounts, validity an
     statuses.map((item) => item.status),
     ['used', 'expired', 'pending_claim'],
   );
+
+  // P1-4：同面额同标题但券种（scope）不同的券，id 必须区分，不能互相覆盖。
+  const scoped = parseCouponCardsFromText(
+    ['满100减20\n店铺券', '满100减20\n平台券'],
+    'coupon_center',
+    now,
+  );
+  assert.equal(scoped[0]?.scope, 'shop');
+  assert.equal(scoped[1]?.scope, 'all');
+  assert.notEqual(scoped[0]?.id, scoped[1]?.id);
+
+  // P1-4：同面额同标题但有效期不同的券，id 也必须区分。
+  const dated = parseCouponCardsFromText(
+    ['满100减20\n有效期至2026-01-31', '满100减20\n有效期至2026-02-28'],
+    'coupon_center',
+    now,
+  );
+  assert.equal(dated[0]?.validTo.startsWith('2026-01-31'), true);
+  assert.equal(dated[1]?.validTo.startsWith('2026-02-28'), true);
+  assert.notEqual(dated[0]?.id, dated[1]?.id);
 });
 
 // ---------------------------------------------------------------------------
@@ -699,6 +823,35 @@ test('pollQrLogin marks the session EXPIRED when the QR code expires', async () 
   }
 });
 
+test('P0-1 pollQrLogin never treats chrome-error / about:blank as LOGGED_IN without a login cookie', async () => {
+  const profileDir = tmpProfileDir();
+  const fake = createFakeLauncher();
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: fake.launcher,
+    env: {},
+    now: () => new Date('2026-12-28T00:00:00.000Z'),
+  });
+  try {
+    const started = await adapter.startQrLogin();
+    assert.equal(started.ok, true);
+    if (!started.ok) throw new Error('startQrLogin 应成功');
+    const page = fake.getBrowser().page;
+    page.bodyText = '';
+    for (const nonLoginUrl of ['chrome-error://chromewebdata/', 'about:blank']) {
+      page.urlValue = nonLoginUrl;
+      const polled = await adapter.pollQrLogin(started.value.sessionId);
+      assert.equal(polled.ok, true, `${nonLoginUrl} 轮询本身应成功返回快照`);
+      if (!polled.ok) throw new Error('pollQrLogin 应成功');
+      assert.notEqual(polled.value.state, 'LOGGED_IN', `${nonLoginUrl} 无登录 Cookie 绝不能判为已登录`);
+      assert.equal(polled.value.state, 'QR_READY');
+    }
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
 test('startQrLogin enters LOGGED_IN directly when a login cookie already exists', async () => {
   const profileDir = tmpProfileDir();
   const browser = new FakeBrowser();
@@ -765,7 +918,14 @@ test('adapter reports PROFILE_LOCKED when another adapter holds the profile lock
 /**
  * 建一个已登录（含登录 Cookie）的离线适配器，供 P0-1 / P0-2 / P0-3 / P0-6 测试复用。
  */
-async function createLoggedInHarness(options: { profileDir?: string; lockHeartbeatMs?: number } = {}) {
+async function createLoggedInHarness(
+  options: {
+    profileDir?: string;
+    lockHeartbeatMs?: number;
+    claimOutcomePollIntervalMs?: number;
+    claimOutcomeMaxPolls?: number;
+  } = {},
+) {
   const profileDir = options.profileDir ?? tmpProfileDir();
   const fake = createFakeLauncher();
   const adapter = new DesktopChromiumAdapter({
@@ -774,6 +934,9 @@ async function createLoggedInHarness(options: { profileDir?: string; lockHeartbe
     env: {},
     now: () => new Date('2026-12-28T00:00:00.000Z'),
     ...(options.lockHeartbeatMs !== undefined ? { lockHeartbeatMs: options.lockHeartbeatMs } : {}),
+    // 离线单测默认零延迟；专属异步轮询用例显式注入短间隔。
+    claimOutcomePollIntervalMs: options.claimOutcomePollIntervalMs ?? 0,
+    claimOutcomeMaxPolls: options.claimOutcomeMaxPolls ?? 4,
   });
   const started = await adapter.startQrLogin();
   if (!started.ok) throw new Error('startQrLogin 应成功');
@@ -808,7 +971,12 @@ test('P0-1 concurrent browser operations never drive the same page in parallel',
 test('P0-2 refuses to click when the live button text changed or turned into a paid entry', async () => {
   const { adapter, page, profileDir } = await createLoggedInHarness();
   try {
-    const couponId = parseCouponCardsFromText(['满300减50 立即领取'], 'coupon_center')[0]?.id ?? '';
+    const couponId =
+      parseCouponCardsFromText(
+        ['满300减50 立即领取'],
+        'coupon_center',
+        new Date('2026-12-28T00:00:00.000Z'),
+      )[0]?.id ?? '';
     assert.ok(couponId);
     page.candidates = [
       claimCandidate('立即领取', '满300减50 立即领取', 'button.reused', '[data-cardradar-card-0="1"]'),
@@ -843,7 +1011,12 @@ test('P0-2 refuses to click when the live button text changed or turned into a p
 test('P0-6 post-click recheck returns failed (never claimed) on failure toast or missing success signal', async () => {
   const { adapter, page, profileDir } = await createLoggedInHarness();
   try {
-    const couponId = parseCouponCardsFromText(['满100减20 立即领取'], 'coupon_center')[0]?.id ?? '';
+    const couponId =
+      parseCouponCardsFromText(
+        ['满100减20 立即领取'],
+        'coupon_center',
+        new Date('2026-12-28T00:00:00.000Z'),
+      )[0]?.id ?? '';
     const selector = 'button.post-click';
     const cardSelector = '[data-cardradar-card-0="1"]';
     page.candidates = [claimCandidate('立即领取', '满100减20 立即领取', selector, cardSelector)];
@@ -886,10 +1059,67 @@ test('P0-6 post-click recheck returns failed (never claimed) on failure toast or
   }
 });
 
+test('P0-2 claimCoupon polls briefly for delayed XHR success/failure signals', async () => {
+  const { adapter, page, profileDir } = await createLoggedInHarness({
+    claimOutcomePollIntervalMs: 5,
+    claimOutcomeMaxPolls: 6,
+  });
+  try {
+    const couponId =
+      parseCouponCardsFromText(
+        ['满100减20 立即领取'],
+        'coupon_center',
+        new Date('2026-12-28T00:00:00.000Z'),
+      )[0]?.id ?? '';
+    const selector = 'button.delayed';
+    const cardSelector = '[data-cardradar-card-0="1"]';
+    page.candidates = [claimCandidate('立即领取', '满100减20 立即领取', selector, cardSelector)];
+    page.elementTexts[selector] = '立即领取';
+    page.elementTexts[cardSelector] = '满100减20 立即领取';
+
+    // 成功信号延迟出现：短轮询窗口内捕获，不能误判 failed。
+    page.clickEffects[selector] = {
+      buttonText: '已领取',
+      cardSelector,
+      cardText: '满100减20 去使用',
+      bodyText: '优惠券 领取成功',
+      delayMs: 12,
+    };
+    const delayedSuccess = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(delayedSuccess.ok, true);
+    if (!delayedSuccess.ok) throw new Error('claimCoupon 应返回结果对象');
+    assert.equal(delayedSuccess.value.status, 'claimed');
+    assert.equal(delayedSuccess.value.coupon?.status, 'available');
+    assert.deepEqual(page.clicks, [selector]);
+
+    // 明确失败提示延迟出现：轮询捕获后按失败返回。
+    page.clickEffects[selector] = {
+      bodyText: '优惠券 已抢光，请稍后再试',
+      delayMs: 12,
+    };
+    page.bodyText = '优惠券';
+    page.elementTexts[selector] = '立即领取';
+    page.elementTexts[cardSelector] = '满100减20 立即领取';
+    const delayedFailure = await adapter.claimCoupon('coupon_center', couponId);
+    assert.equal(delayedFailure.ok, true);
+    if (!delayedFailure.ok) throw new Error('claimCoupon 应返回结果对象');
+    assert.equal(delayedFailure.value.status, 'failed');
+    assert.match(delayedFailure.value.message, /已抢光/);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
 test('P0-3 sub-frame / captcha widget fingerprints trigger NEED_VERIFY without clicking', async () => {
   const { adapter, page, profileDir } = await createLoggedInHarness();
   try {
-    const couponId = parseCouponCardsFromText(['满300减50 立即领取'], 'coupon_center')[0]?.id ?? '';
+    const couponId =
+      parseCouponCardsFromText(
+        ['满300减50 立即领取'],
+        'coupon_center',
+        new Date('2026-12-28T00:00:00.000Z'),
+      )[0]?.id ?? '';
     page.candidates = [claimCandidate('立即领取', '满300减50 立即领取', 'button.verify', '[data-cardradar-card-0="1"]')];
     page.elementTexts['button.verify'] = '立即领取';
     page.framesList = [new FakeFrame('请拖动滑块完成验证')];
@@ -986,6 +1216,38 @@ test('P0-4 heartbeat lock loss closes the browser and blocks every later operati
   }
 });
 
+test('P1-5 failed browser.close keeps the process handle for forceKillDesktopBrowsers', async () => {
+  const profileDir = tmpProfileDir();
+  const fake = createFakeLauncher();
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: fake.launcher,
+    env: {},
+  });
+  try {
+    const started = await adapter.startQrLogin();
+    assert.equal(started.ok, true);
+    const browser = fake.getBrowser();
+    const signals: string[] = [];
+    browser.processChild = {
+      pid: 424242,
+      kill: (signal?: NodeJS.Signals | string) => {
+        signals.push(String(signal ?? ''));
+        return true;
+      },
+    };
+    browser.closeFails = true;
+    await adapter.dispose();
+    assert.deepEqual(signals, [], 'close 失败前绝不应误判已关闭 / 提前丢弃句柄');
+    const killed = forceKillDesktopBrowsers();
+    assert.ok(killed >= 1);
+    assert.deepEqual(signals, ['SIGKILL']);
+  } finally {
+    forceKillDesktopBrowsers();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
 test('logout closes the headless browser and releases the profile lock', async () => {
   const { adapter, browser, profileDir } = await createLoggedInHarness();
   try {
@@ -999,4 +1261,417 @@ test('logout closes the headless browser and releases the profile lock', async (
     await adapter.dispose();
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
+});
+
+test('登录页默认停在「手机登录」：点击「扫码登录」页签后抓到 img.qr-code-box 二维码', async () => {
+  const profileDir = tmpProfileDir();
+  let browser: FakeBrowser | null = null;
+  const launcher: BrowserLauncher = async () => {
+    const created = new FakeBrowser();
+    // 实机结构：默认手机登录页签下 imgs: []、canvases: 0，二维码要切页签后才出现。
+    created.page.qrVisible = false;
+    created.page.qrTabLabel = '扫码登录';
+    created.page.qrImageSrc = null;
+    browser = created;
+    return created;
+  };
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: launcher,
+    env: {},
+    pageTimeoutMs: 1_200,
+  });
+  try {
+    const started = await adapter.startQrLogin();
+    assert.equal(started.ok, true, started.ok ? '' : started.error.message);
+    if (!started.ok) throw new Error('startQrLogin 应成功');
+    assert.equal(started.value.state, 'QR_READY');
+    assert.match(started.value.qrImage, /^data:image\/png;base64,/);
+
+    const page = (browser as FakeBrowser | null)?.page;
+    assert.ok(page, '浏览器必须已启动');
+    assert.equal(page.qrTabClicks, 1, '默认手机登录页签下必须点一次「扫码登录」');
+    // 移动端视口：避免默认 800×600 把页签与二维码裁到首屏外。
+    assert.deepEqual(page.viewportCalls[0], { width: 430, height: 860, deviceScaleFactor: 2 });
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+test('screenshot 不可用时从二维码 img 的 data:image/png;base64 src 兜底提取', async () => {
+  const profileDir = tmpProfileDir();
+  const fallbackDataUrl = 'data:image/png;base64,ZmFsbGJhY2stcXItcG5n';
+  let browser: FakeBrowser | null = null;
+  const launcher: BrowserLauncher = async () => {
+    const created = new FakeBrowser();
+    // 页面本身就有二维码（默认页签），但截图拿不到：必须走 <img src> 的 data URL 兜底。
+    created.page.screenshotFails = true;
+    created.page.qrImageSrc = fallbackDataUrl;
+    browser = created;
+    return created;
+  };
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: launcher,
+    env: {},
+    pageTimeoutMs: 1_200,
+  });
+  try {
+    const started = await adapter.startQrLogin();
+    assert.equal(started.ok, true, started.ok ? '' : started.error.message);
+    if (!started.ok) throw new Error('startQrLogin 应成功');
+    assert.equal(started.value.qrImage, fallbackDataUrl);
+    const page = (browser as FakeBrowser | null)?.page;
+    assert.ok(page, '浏览器必须已启动');
+    assert.equal(page.qrTabClicks, 0, '页面已有二维码时不应多切一次页签');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 真实 Puppeteer 序列化隔离回归
+//
+// 真实环境里 `page.evaluate(fn, ...args)` 只把 `fn.toString()` 送进浏览器隔离上下文，
+// Node 模块作用域里的辅助函数 / 常量全部不存在。这里用 `new Function` 复刻该语义：
+// 任何回调只要偷偷引用了外层闭包，就会在调用时抛 ReferenceError。
+// ---------------------------------------------------------------------------
+
+interface MockDomNodeLike {
+  tagName: string;
+  innerText: string;
+  textContent: string;
+  children: MockDomNodeLike[];
+  selectors: string[];
+  naturalWidth?: number;
+  naturalHeight?: number;
+  setAttribute(name: string, value: string): void;
+  getAttribute(name: string): string | null;
+  getBoundingClientRect(): { width: number; height: number };
+  click?(): void;
+  closest?(): MockDomNodeLike | null;
+}
+
+interface MockDomOptions {
+  innerText?: string;
+  selectors?: string[];
+  children?: MockDomNodeLike[];
+  attrs?: Record<string, string>;
+  box?: { width: number; height: number };
+  card?: MockDomNodeLike;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  onClick?: () => void;
+}
+
+function makeMockDomNode(tagName: string, options: MockDomOptions = {}): MockDomNodeLike {
+  const attrs: Record<string, string> = { ...(options.attrs ?? {}) };
+  const node: MockDomNodeLike = {
+    tagName,
+    innerText: options.innerText ?? '',
+    textContent: options.innerText ?? '',
+    children: options.children ?? [],
+    selectors: options.selectors ?? [],
+    setAttribute(name: string, value: string) {
+      attrs[name] = value;
+    },
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? (attrs[name] ?? null) : null;
+    },
+    getBoundingClientRect() {
+      return options.box ?? { width: 0, height: 0 };
+    },
+  };
+  if (options.naturalWidth !== undefined) node.naturalWidth = options.naturalWidth;
+  if (options.naturalHeight !== undefined) node.naturalHeight = options.naturalHeight;
+  if (options.onClick) node.click = options.onClick;
+  if (options.card) node.closest = () => options.card ?? null;
+  return node;
+}
+
+/** 极简假 document：按选择器字符串 / data-* 属性精确匹配节点。 */
+function makeMockDocument(bodyText: string, nodes: MockDomNodeLike[]) {
+  const attributePattern = /^\[([A-Za-z0-9_-]+)="([^"]*)"\]$/;
+  const findByAttribute = (selector: string): MockDomNodeLike | null => {
+    const match = attributePattern.exec(selector);
+    if (!match) return null;
+    const name = match[1] ?? '';
+    const value = match[2] ?? '';
+    return nodes.find((node) => node.getAttribute(name) === value) ?? null;
+  };
+  return {
+    body: { innerText: bodyText, textContent: bodyText },
+    querySelectorAll(selector: string): MockDomNodeLike[] {
+      const attributeHit = findByAttribute(selector);
+      if (attributeHit) return [attributeHit];
+      return nodes.filter((node) => node.selectors.includes(selector));
+    },
+    querySelector(selector: string): MockDomNodeLike | null {
+      return findByAttribute(selector) ?? nodes.find((node) => node.selectors.includes(selector)) ?? null;
+    },
+  };
+}
+
+class IsolatedPage extends FakePage {
+  domNodes: MockDomNodeLike[] = [];
+  clickHook: ((selector: string) => void) | null = null;
+
+  /** 复刻真实 Puppeteer：回调序列化后在隔离上下文执行，模块闭包一律不可见。 */
+  override async evaluate<T>(fn: (...args: any[]) => T | Promise<T>, ...args: any[]): Promise<T> {
+    // tsx/esbuild 的 keepNames 会在函数体内注入 `__name(...)`，那只是测试运行时的转译产物
+    // （生产构建 `tsc` 不注入）。这里只把 `__name` 作为隔离作用域的唯一注入口，
+    // 其余自由变量仍然必须由回调自己解决——闭包泄露依旧会抛 ReferenceError。
+    const detached = new Function('__name', `return (${fn.toString()});`)((target: unknown) => target) as (
+      ...rest: any[]
+    ) => T;
+    const holder = globalThis as unknown as { document?: unknown };
+    const previous = holder.document;
+    holder.document = makeMockDocument(this.bodyText, this.domNodes);
+    try {
+      return await detached(...args);
+    } finally {
+      holder.document = previous;
+    }
+  }
+
+  override async click(selector: string): Promise<void> {
+    this.clicks.push(selector);
+    this.clickHook?.(selector);
+  }
+}
+
+function createIsolatedRuntime(setup: (page: IsolatedPage, cookies: DesktopBrowserCookie[]) => void): {
+  launcher: BrowserLauncher;
+  page: IsolatedPage;
+  cookies: DesktopBrowserCookie[];
+} {
+  const page = new IsolatedPage();
+  const cookies: DesktopBrowserCookie[] = [];
+  setup(page, cookies);
+  const launcher: BrowserLauncher = async () =>
+    ({
+      newPage: async () => page,
+      cookies: async () => [...cookies],
+      deleteCookie: async (...targets: DesktopBrowserCookie[]) => {
+        for (const target of targets) {
+          const index = cookies.findIndex(
+            (cookie) => cookie.name === target.name && cookie.value === target.value,
+          );
+          if (index >= 0) cookies.splice(index, 1);
+        }
+      },
+      close: async () => undefined,
+    }) as DesktopBrowser;
+  return { launcher, page, cookies };
+}
+
+async function withIsolatedAdapter(
+  setup: (page: IsolatedPage, cookies: DesktopBrowserCookie[]) => void,
+  run: (
+    adapter: DesktopChromiumAdapter,
+    page: IsolatedPage,
+    cookies: DesktopBrowserCookie[],
+  ) => Promise<void>,
+): Promise<void> {
+  const profileDir = tmpProfileDir();
+  const runtime = createIsolatedRuntime(setup);
+  const adapter = new DesktopChromiumAdapter({
+    profileDir,
+    browserLauncher: runtime.launcher,
+    env: {},
+    pageTimeoutMs: 1_200,
+  });
+  try {
+    await run(adapter, runtime.page, runtime.cookies);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+}
+
+test('全部 page.evaluate 回调在真实序列化隔离作用域内可独立运行（防闭包泄露回归）', async () => {
+  const qrDataUrl = 'data:image/png;base64,UkVBTC1RUi1QTkc=';
+  let spanClicks = 0;
+  let outerClicks = 0;
+
+  // A. 登录页默认「手机登录」：父 div 包着 span 页签，只点子元素；点完出现 img.qr-code-box。
+  await withIsolatedAdapter(
+    (page) => {
+      page.qrBase64 = null; // 没有 screenshot handle，只能走 <img src> 兜底
+      page.bodyText = '';
+      const qrImage = makeMockDomNode('IMG', {
+        selectors: ['img.qr-code-box'],
+        attrs: { src: qrDataUrl },
+        naturalWidth: 196,
+        naturalHeight: 196,
+      });
+      const span = makeMockDomNode('SPAN', {
+        innerText: '扫码登录',
+        selectors: ['button, a, span, div'],
+        box: { width: 64, height: 24 },
+        onClick: () => {
+          spanClicks += 1;
+          page.domNodes.push(qrImage);
+        },
+      });
+      const outer = makeMockDomNode('DIV', {
+        innerText: '扫码登录',
+        children: [span],
+        selectors: ['button, a, span, div'],
+        box: { width: 120, height: 40 },
+        onClick: () => {
+          outerClicks += 1;
+        },
+      });
+      page.domNodes = [outer, span];
+    },
+    async (adapter) => {
+      const started = await adapter.startQrLogin();
+      assert.equal(started.ok, true, started.ok ? '' : started.error.message);
+      if (!started.ok) throw new Error('startQrLogin 应成功');
+      assert.equal(started.value.qrImage, qrDataUrl);
+      assert.equal(spanClicks, 1, '必须点到最内层 span 页签');
+      assert.equal(outerClicks, 0, '外层 div 只承载文案，不应被点');
+    },
+  );
+
+  // B. captureQrImage 的 >=80px 过滤：40×40 图标跳过，196×196 正常截图。
+  await withIsolatedAdapter(
+    (page) => {
+      page.qrBase64 = 'U0NSRUVOU0hPVC1QTkc=';
+      page.qrBox = { width: 40, height: 40 };
+    },
+    async (adapter) => {
+      const started = await adapter.startQrLogin();
+      assert.equal(started.ok, false, '40×40 的图标不能当二维码截图');
+      if (!started.ok) assert.equal(started.error.code, 'PAGE_SHAPE_CHANGED');
+    },
+  );
+
+  await withIsolatedAdapter(
+    (page) => {
+      page.qrBase64 = 'U0NSRUVOU0hPVC1QTkc=';
+      page.qrBox = { width: 196, height: 196 };
+    },
+    async (adapter) => {
+      const started = await adapter.startQrLogin();
+      assert.equal(started.ok, true, started.ok ? '' : started.error.message);
+      if (!started.ok) throw new Error('startQrLogin 应成功');
+      assert.match(started.value.qrImage, /^data:image\/png;base64,/);
+    },
+  );
+
+  // C. assertNoVerification 第三层 DOM 指纹：选择器靠参数传入，验证码控件必须能命中。
+  await withIsolatedAdapter(
+    (page) => {
+      page.bodyText = '';
+      page.domNodes = [makeMockDomNode('DIV', { selectors: ['#nc_1_wrapper'] })];
+    },
+    async (adapter) => {
+      const started = await adapter.startQrLogin();
+      assert.equal(started.ok, false);
+      if (!started.ok) {
+        assert.equal(started.error.code, 'NEED_VERIFY');
+        assert.match(started.error.message, /安全验证/);
+      }
+    },
+  );
+
+  // D. 领券入口 / 领券 / 券包：readBodyText、CollectCouponCards、CollectClaimCandidates、
+  //    ReadElementText 四条回调都在隔离作用域里跑通。
+  await withIsolatedAdapter(
+    (page, cookies) => {
+      cookies.push({
+        name: 'PDDAccessToken',
+        value: 'isolated-token',
+        domain: '.yangkeduo.com',
+        path: '/',
+      });
+      page.bodyText = '优惠券 满300减50 立即领取';
+      const card = makeMockDomNode('LI', {
+        innerText: '满300减50 立即领取',
+        selectors: ['[class*="coupon"], [class*="Coupon"], [class*="voucher"], [class*="card"], li'],
+      });
+      const button = makeMockDomNode('BUTTON', {
+        innerText: '立即领取',
+        selectors: [
+          'button, [role="button"], a, [class*="btn"], [class*="button"], [class*="coupon"] [class*="btn"]',
+        ],
+        card,
+      });
+      page.domNodes = [card, button];
+      page.clickHook = () => {
+        button.innerText = '已领取';
+        button.textContent = '已领取';
+        card.innerText = '满300减50 已领取';
+        card.textContent = '满300减50 已领取';
+        page.bodyText = '优惠券 领取成功';
+      };
+    },
+    async (adapter) => {
+      const entry = await adapter.readCouponEntry('brand_subsidy_activity');
+      assert.equal(entry.ok, true, entry.ok ? '' : entry.error.message);
+      if (!entry.ok) throw new Error('readCouponEntry 应成功');
+      assert.equal(entry.value.length, 1);
+      const coupon = entry.value[0];
+      assert.ok(coupon);
+      assert.equal(coupon.amount, 50);
+
+      const claimed = await adapter.claimCoupon('brand_subsidy_activity', coupon.id);
+      assert.equal(claimed.ok, true, claimed.ok ? '' : claimed.error.message);
+      if (!claimed.ok) throw new Error('claimCoupon 应成功');
+      assert.equal(claimed.value.status, 'claimed');
+
+      const wallet = await adapter.readCouponWallet();
+      assert.equal(wallet.ok, true, wallet.ok ? '' : wallet.error.message);
+      if (!wallet.ok) throw new Error('readCouponWallet 应成功');
+      assert.equal(wallet.value.items.length, 1);
+      assert.match(wallet.value.accountLabel, /^pdd\*\*\*/);
+    },
+  );
+
+  // E. readActivityPrice：ReadPriceBaseline 在隔离作用域里读 body 文本。
+  await withIsolatedAdapter(
+    (page) => {
+      page.bodyText = '原价 329 元 百亿补贴价 268 元';
+    },
+    async (adapter) => {
+      const price = await adapter.readActivityPrice('goods-isolated-1');
+      assert.equal(price.ok, true, price.ok ? '' : price.error.message);
+      if (!price.ok) throw new Error('readActivityPrice 应成功');
+      assert.equal(price.value.listPrice, 329);
+      assert.equal(price.value.subsidyPrice, 268);
+    },
+  );
+
+  // F. 主 frame 内嵌 <script> i18n 文案不误报 NEED_VERIFY，子 iframe 真实滑块提示仍严格拦截。
+  await withIsolatedAdapter(
+    (page) => {
+      page.bodyText = '手机登录\n扫码登录\n发送验证码\n登录';
+      page.qrSelector = 'img.qr-code-box';
+      page.qrBox = { width: 196, height: 196 };
+      const mainFrame = {
+        content: async () =>
+          '<html><body><script>window.__I18N__={"zh":"请输入验证码","risk":"安全验证"};</script><button>发送验证码</button></body></html>',
+      };
+      (page as unknown as { mainFrame: () => typeof mainFrame }).mainFrame = () => mainFrame;
+      page.framesList = [mainFrame];
+    },
+    async (adapter, page) => {
+      const qr = await adapter.startQrLogin();
+      assert.equal(qr.ok, true, qr.ok ? '' : qr.error.message);
+      if (!qr.ok) throw new Error('主 frame 脚本不应误报 NEED_VERIFY');
+      assert.equal(qr.value.state, 'QR_READY');
+
+      // 子 iframe 出现真实可见滑块验证文本时仍必须立刻停手。
+      page.framesList.push({
+        content: async () => '<html><body><script>var x=1;</script><div>请拖动滑块完成验证</div></body></html>',
+      });
+      const polled = await adapter.pollQrLogin(qr.value.sessionId);
+      assert.equal(polled.ok, false);
+      if (!polled.ok) assert.equal(polled.error.code, 'NEED_VERIFY');
+    },
+  );
 });

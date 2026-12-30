@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  明文 HTTP 全面禁止：云端快照只走 HTTPS，WebView 里的拼多多页面同样只允许 https://。
+  没有为任何域名开 cleartext 例外，避免弱网环境下被降级劫持。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

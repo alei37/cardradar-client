@@ -18,18 +18,19 @@ env:
 #   轻量更新包：cardradar-client-<ver>-portable.tar.gz（全平台通用，控制在 50MB 内）
 #   Windows：CardRadar-Setup-<ver>-win-x64.exe、CardRadar-<ver>-win-x64-portable.zip
 #   macOS：CardRadar-<ver>-macos-arm64.dmg
+#   Android：CardRadar-<ver>-android.apk（内置拼多多领券浏览器与后台降价推送）
 
 jobs:
   build-linux:
     name: Linux（.deb + 便携包 + 更新包）
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
       # 导出仓不携带 pnpm-lock.yaml，CI 每次按各包 package.json 重新解析依赖。
       - name: 安装依赖
         run: pnpm install --no-frozen-lockfile
@@ -54,13 +55,13 @@ jobs:
   build-windows:
     name: Windows（安装程序 + 便携 zip）
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
       - name: 安装依赖
         run: pnpm install --no-frozen-lockfile
       - name: 构建（packages/*/dist、apps/desktop/dist、apps/client-web/dist）
@@ -91,13 +92,13 @@ jobs:
   build-macos:
     name: macOS（.app + dmg）
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
       - name: 安装依赖
         run: pnpm install --no-frozen-lockfile
       - name: 构建（packages/*/dist、apps/desktop/dist、apps/client-web/dist）
@@ -114,10 +115,109 @@ jobs:
           path: release/*.dmg
           if-no-files-found: error
 
+  # Android 包在 Linux 上交叉编译：JDK 21 + Android SDK 由 ubuntu-latest 镜像提供。
+  # 仓库配了 ANDROID_KEYSTORE_BASE64 就用正式签名，没配就自动回退 debug 签名，
+  # 保证任何一次 tag 都能产出可以安装的 APK，不会因为缺密钥整条发版流水线失败。
+  build-android:
+    name: Android（签名 APK）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: 读取版本号并算出整数 versionCode
+        id: meta
+        run: |
+          set -eu
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v$VERSION"
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$TAG" != "v$VERSION" ]; then
+            echo "发布标签 $TAG 与 package.json 版本 v$VERSION 不一致，拒绝构建错版本 APK。" >&2
+            exit 1
+          fi
+          VERSION_CODE=$(node -e "const parts = require('./package.json').version.split('.').map((part) => parseInt(part, 10) || 0); console.log(parts[0] * 10000 + parts[1] * 100 + parts[2])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "本次构建 Android APK：$VERSION（versionCode=$VERSION_CODE）"
+      - name: 安装依赖并构建工作区
+        run: pnpm install --no-frozen-lockfile && pnpm build
+      - name: 同步 Capacitor 的 Android 工程
+        run: |
+          set -eu
+          cd apps/mobile
+          npx cap sync android
+      - name: 准备 Release 签名（可选，未配置时走 debug 签名兜底）
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -eu
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "未配置 ANDROID_KEYSTORE_BASE64：构建时自动回退 build.gradle 的 debug 签名，仍可产出可安装 APK。"
+            exit 0
+          fi
+          KEYSTORE="$RUNNER_TEMP/cardradar-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+          {
+            echo "CARDRADAR_KEYSTORE_PATH=$KEYSTORE"
+            echo "CARDRADAR_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "CARDRADAR_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "CARDRADAR_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+      - name: 清理临时签名密钥
+        if: always()
+        run: |
+          set -eu
+          if [ -n "${CARDRADAR_KEYSTORE_PATH:-}" ]; then
+            rm -f "$CARDRADAR_KEYSTORE_PATH"
+          fi
+      - name: 编译 Release APK
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -eu
+          cd apps/mobile/android
+          chmod +x gradlew
+          ./gradlew assembleRelease -PversionName="$VERSION" -PversionCode="$VERSION_CODE"
+      - name: 校验 APK 产物并整理成发布文件名
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          APK=$(find apps/mobile/android/app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "没有生成 Release APK（apps/mobile/android/app/build/outputs/apk/release/），拒绝发布。" >&2
+            exit 1
+          fi
+          mkdir -p release
+          cp "$APK" "release/CardRadar-$VERSION-android.apk"
+          ls -l release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardradar-android
+          path: release/*-android.apk
+          if-no-files-found: error
+
   publish-release:
     name: 汇总产物并发布 GitHub Release
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-linux, build-windows, build-macos, build-android]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -132,6 +232,10 @@ jobs:
             TAG="$GITHUB_REF_NAME"
           else
             TAG="v$VERSION"
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$TAG" != "v$VERSION" ]; then
+            echo "发布标签 $TAG 与 package.json 版本 v$VERSION 不一致，拒绝发布。" >&2
+            exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -191,6 +295,7 @@ jobs:
           const exe = find(/-win-x64\.exe$/);
           const winZip = find(/-win-x64-portable\.zip$/);
           const dmg = find(/\.dmg$/);
+          const apk = find(/-android\.apk$/);
 
           const assets = [
             asset("portable-bundle", portable),
@@ -199,6 +304,7 @@ jobs:
             asset("installer-windows-x64", exe),
             asset("portable-windows-x64", winZip),
             asset("installer-macos-arm64", dmg),
+            asset("installer-android-apk", apk),
           ].filter((entry) => entry !== null);
 
           const manifest = {
@@ -207,7 +313,7 @@ jobs:
             channel,
             publishedAt: new Date().toISOString(),
             notes: [
-              "免装 Node.js 的跨平台安装包 " + version + "：Windows 安装程序、Linux .deb、macOS dmg，以及全平台通用的轻量便携更新包。",
+              "免装 Node.js 的跨平台安装包 " + version + "：Windows 安装程序、Linux .deb、macOS dmg、Android APK，以及全平台通用的轻量便携更新包。",
             ],
             releaseUrl: "https://github.com/" + repo + "/releases/tag/" + tag,
             assets,
@@ -220,6 +326,7 @@ jobs:
             ["macOS 11+（Apple Silicon）", dmg, "拖进「应用程序」即可，已内嵌运行时"],
             ["Ubuntu/Debian（amd64）", deb, "sudo dpkg -i 安装后命令行输入 cardradar"],
             ["Linux 便携版（x64）", linuxTar, "解压后运行 ./CardRadar，可注册应用菜单"],
+            ["Android 7.0+（APK）", apk, "直接安装，内置拼多多安全领券浏览器与后台心愿单降价推送"],
             ["全平台轻量更新包", portable, "工作台一键更新用，不含运行时"],
           ];
 
@@ -264,12 +371,14 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖上传产物。"
             gh release upload "$TAG" $FILES --clobber
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
           else
             gh release create "$TAG" $FILES \
               --title "CardRadar 卡带雷达 $TAG" \
               --notes-file RELEASE_NOTES.md
           fi
       - name: 同步到国内镜像（可选）
+        continue-on-error: true
         env:
           # 国内镜像地址，例如 https://cardradar.cc；没配置就跳过这一步。
           MIRROR_BASE: ${{ secrets.CARDRADAR_RELEASE_WEBHOOK_URL }}
@@ -281,16 +390,24 @@ jobs:
             echo "仓库没有配置国内镜像推送地址或令牌，本次只发布 GitHub Release。"
             exit 0
           fi
+          case "$MIRROR_BASE" in
+            https://*) ;;
+            *)
+              echo "MIRROR_BASE 必须以 https:// 开头，拒绝明文同步；本次只发布 GitHub Release。" >&2
+              exit 1
+              ;;
+          esac
           cd release
           ARCHIVE=$(ls | grep -E 'portable\.tar\.gz$' | head -n 1)
+          APK=$(ls | grep -E '\-android\.apk$' | head -n 1)
           if [ -z "$ARCHIVE" ]; then
             echo "没有找到便携更新包，跳过镜像同步。"
             exit 0
           fi
-          SHA256=$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)
           BASE=${MIRROR_BASE%/}
           MIRROR_URL="$BASE/releases/client/$TAG/$ARCHIVE"
-          # 先传镜像包：服务端会重算 SHA-256 并强制比对，不一致就不落盘。
+          # 先传便携更新包：服务端会重算 SHA-256 并强制比对，不一致就不落盘。
+          SHA256=$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)
           curl -sS -f --retry 3 --retry-delay 5 -X POST \
             "$BASE/api/ingest/client-release/asset?tag=$TAG&filename=$ARCHIVE" \
             -H "Authorization: Bearer $MIRROR_TOKEN" \
@@ -298,20 +415,47 @@ jobs:
             -H "content-type: application/octet-stream" \
             --data-binary @"$ARCHIVE" \
             -o /dev/null
-          # 再推清单，顺手把镜像下载地址写进 assets，工作台就能优先走国内镜像。
-          MIRROR_TAG="$TAG" MIRROR_URL="$MIRROR_URL" MIRROR_ARCHIVE="$ARCHIVE" node --input-type=module -e '
+          # APK 只有不超过 50MB 才进镜像（服务端对单个 asset 有 50MB 上限）。
+          APK_MIRROR=""
+          APK_URL=""
+          if [ -n "$APK" ]; then
+            APK_BYTES=$(wc -c < "$APK" | tr -d '[:space:]')
+            if [ "$APK_BYTES" -le 52428800 ]; then
+              APK_SHA256=$(sha256sum "$APK" | cut -d ' ' -f 1)
+              APK_URL="$BASE/releases/client/$TAG/$APK"
+              curl -sS -f --retry 3 --retry-delay 5 -X POST \
+                "$BASE/api/ingest/client-release/asset?tag=$TAG&filename=$APK" \
+                -H "Authorization: Bearer $MIRROR_TOKEN" \
+                -H "x-cardradar-sha256: $APK_SHA256" \
+                -H "content-type: application/octet-stream" \
+                --data-binary @"$APK" \
+                -o /dev/null
+              APK_MIRROR="$APK"
+              echo "Android APK 已上传国内镜像：$APK"
+            else
+              echo "Android APK 体积 $((APK_BYTES / 1024 / 1024))MB 超过镜像 50MB 上限，只留在 GitHub Release。"
+            fi
+          fi
+          # 再推清单：便携包与 APK 都保留，并把镜像下载地址写进 assets，工作台就能优先走国内镜像。
+          MIRROR_TAG="$TAG" MIRROR_URL="$MIRROR_URL" MIRROR_ARCHIVE="$ARCHIVE" MIRROR_APK="$APK_MIRROR" MIRROR_APK_URL="$APK_URL" node --input-type=module -e '
           import fs from "node:fs";
           const file = "latest.json";
           const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
           const archive = process.env.MIRROR_ARCHIVE ?? "";
           const mirrorUrl = process.env.MIRROR_URL ?? "";
-          // 国内镜像只收轻量便携更新包：服务端 schema 对每个 asset 有 50MB 上限，
-          // 45–55MB 的完整安装包留在 GitHub Release 的 latest.json 里即可。
+          const apk = process.env.MIRROR_APK ?? "";
+          const apkUrl = process.env.MIRROR_APK_URL ?? "";
+          // 国内镜像只收轻量产物：便携更新包与 50MB 以内的 Android APK；服务端 schema
+          // 对每个 asset 有 50MB 上限，完整安装包继续留在 GitHub Release 的 latest.json 里。
+          const wanted = new Set(["portable-bundle"]);
+          if (apk !== "") wanted.add("installer-android-apk");
           manifest.assets = manifest.assets
-            .filter((entry) => entry.platform === "portable-bundle")
-            .map((entry) =>
-              entry.filename === archive ? { ...entry, mirrorUrl } : entry,
-            );
+            .filter((entry) => wanted.has(entry.platform))
+            .map((entry) => {
+              if (entry.filename === archive) return { ...entry, mirrorUrl };
+              if (apk !== "" && entry.filename === apk) return { ...entry, mirrorUrl: apkUrl };
+              return entry;
+            });
           fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
           '
           curl -sS -f --retry 3 --retry-delay 5 -X POST \
@@ -320,4 +464,4 @@ jobs:
             -H "content-type: application/json" \
             --data-binary @latest.json \
             -o /dev/null
-          echo "便携包与更新清单已同步到国内镜像：$BASE"
+          echo "便携包、Android APK 与更新清单已同步到国内镜像：$BASE"

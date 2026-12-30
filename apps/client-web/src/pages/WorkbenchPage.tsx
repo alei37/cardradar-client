@@ -788,9 +788,9 @@ export function WorkbenchPage() {
   const [games, setGames] = useState<GameWithPrice[]>([]);
   const [collection, setCollection] = useState<CollectionResponse | null>(null);
   const [activeEntryId, setActiveEntryId] = useState('');
-  // 立体展台默认不挂载：WebGL 上下文 + 贴图初始化要吃掉十几 MB，
-  // 打开工作台只做记账/查价时完全没必要付这笔代价。
-  const [stageExpanded, setStageExpanded] = useState(false);
+  // 立体展台默认就在位：进到收藏柜即可直接拖拽查看，不用先点一次才加载。
+  // 收起态只是给低配机器留的开关，正常情况下不会走到。
+  const [stageExpanded, setStageExpanded] = useState(true);
   const [entryForm, setEntryForm] = useState<CollectionFormState>(() => emptyCollectionForm());
   const [alertConfig, setAlertConfig] = useState<AlertConfig | null>(null);
   const [alertDraft, setAlertDraft] = useState<AlertConfig | null>(null);
@@ -1474,8 +1474,26 @@ export function WorkbenchPage() {
     setError('');
     try {
       const res = await localFetch<{
-        imported: { games: number; observationsInserted: number; dailyBestUpserted: number; eshopUpserted: number };
+        ok?: boolean;
+        notModified?: boolean;
+        imported: {
+          games: number;
+          observationsInserted: number;
+          dailyBestUpserted: number;
+          eshopUpserted: number;
+        } | null;
+        stats?: { games?: number };
       }>('/api/local/sync', { method: 'POST', body: JSON.stringify({}) });
+      // 云端快照没变化时后端返回 304（imported: null），不能当成功数据继续读字段。
+      if (res.notModified || !res.imported) {
+        setNotice(
+          `当前已是最新报价（云端数据未变化，本地共 ${res.stats?.games ?? 0} 款卡带）。`,
+        );
+        invalidateApiCache();
+        setSyncRevision((revision) => revision + 1);
+        await loadAll();
+        return;
+      }
       setNotice(
         `同步完成：目录 ${res.imported.games} 款，新增报价 ${res.imported.observationsInserted} 条，日历史 ${res.imported.dailyBestUpserted} 条，eShop ${res.imported.eshopUpserted} 条。`,
       );
@@ -1488,6 +1506,19 @@ export function WorkbenchPage() {
       setSyncing(false);
     }
   };
+
+  // 刚刚装好桌面端时本地目录是空的：首次加载完发现 0 款卡带就自动后台同步一次，
+  // 让用户打开工作台就能看到 314 款卡带与最新报价，不用先自己找同步按钮。
+  // autoSyncedRef 保证每次会话只自动触发一次（失败也不循环重试，交回给用户手动点）。
+  const autoSyncedRef = useRef(false);
+  useEffect(() => {
+    if (!localHost || !token) return;
+    if (autoSyncedRef.current) return;
+    if (!status || status.stats.games !== 0) return;
+    if (syncing) return;
+    autoSyncedRef.current = true;
+    void handleSyncCloud();
+  }, [localHost, token, status, syncing]);
 
   const saveWalletItems = async (nextItems: LocalCouponItem[]): Promise<boolean> => {
     try {
@@ -2101,78 +2132,86 @@ export function WorkbenchPage() {
             <HardDrive size={14} /> 开源桌面端
           </span>
           <h1>本地工作台</h1>
-          <p>
-            扫码自动领免费券、盯心愿单降价、记收藏账本，这些都在你自己电脑上跑：拼多多登录信息、个人券包和本地价格库
-            <strong>只留在本机</strong>，本地服务只监听 <code>127.0.0.1</code>。公开网页不保存任何账号数据。
-          </p>
-          <div className="workbench-pillars">
-            <div>
-              <strong>
-                <Ticket size={16} /> 拼多多扫码自动领免费券
-              </strong>
-              <p>
-                调用本机浏览器无头扫码登录，串行低频自动领百亿补贴与公开免费券，同步个人券包算清「我的到手参考价」；
-                不下单、不支付、不动积分，遇到验证立刻停手。
+          <div className="wb-landing-split">
+            <div className="wb-landing-lead">
+              <p className="wb-landing-lede">
+                扫码领券、盯降价、记收藏账本，全部在你自己的电脑上跑，不经过云端。
+              </p>
+              <ul className="wb-landing-list">
+                <li>
+                  <Ticket size={17} aria-hidden="true" />
+                  <div>
+                    <strong>拼多多扫码自动领免费券</strong>
+                    <p>
+                      用本机浏览器无头扫码登录，串行低频领取百亿补贴与公开免费券，落进个人券包，顺手算出「我的到手参考价」。
+                      不下单、不支付、不动积分，遇到验证立刻停手。
+                    </p>
+                  </div>
+                </li>
+                <li>
+                  <BellRing size={17} aria-hidden="true" />
+                  <div>
+                    <strong>心愿单降价提醒与推送</strong>
+                    <p>
+                      设好目标价，后台定时盯报价；跌破就弹桌面通知，也能推到 Bark、飞书、钉钉或自定义推送地址。
+                    </p>
+                  </div>
+                </li>
+              </ul>
+              <p className="wb-landing-privacy">
+                收藏柜用本机 SQLite 记账：购入价、渠道、版本都落在本地，算二手回血、通关净花费、生成卡带战报图也不上传。本地服务只监听{' '}
+                <code>127.0.0.1</code>，拼多多登录信息、券包与本地价格库<strong>只留在本机</strong>，公开网页不保存任何账号数据。
               </p>
             </div>
-            <div>
-              <strong>
-                <BellRing size={16} /> 心愿单降价提醒和消息推送
-              </strong>
-              <p>
-                设好目标价，后台定时盯着报价变化；跌破目标价立刻弹桌面通知，也能推到 Bark、飞书、钉钉或自定义推送地址。
+            <aside className="wb-landing-side">
+              <a
+                href="https://github.com/alei37/cardradar-client/releases/latest"
+                target="_blank"
+                rel="noreferrer noopener"
+                className="button button-primary wb-landing-cta"
+              >
+                <Download size={16} /> 下载安装程序
+              </a>
+              <p className="wb-landing-platform">
+                Windows <code>.exe</code> · Linux <code>.deb</code> · macOS <code>.dmg</code>
               </p>
-            </div>
-            <div>
-              <strong>
-                <Boxes size={16} /> 3D 卡带收藏柜、回血账本与本地库
-              </strong>
-              <p>
-                记下购入价、渠道和版本，随时算二手回血和通关净花费、生成卡带战报图，报价数据长期留在自己电脑里。
+              <p className="wb-landing-platform is-muted">
+                安装包由 GitHub Releases 提供，自带运行时，不用配环境。
               </p>
-            </div>
+              <div className="wb-landing-cmd">
+                <code>pnpm desktop -- --sync --open</code>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => void handleCopyDesktopCommand()}
+                  aria-label="复制源码启动命令"
+                  title="复制源码启动命令"
+                >
+                  <Copy size={16} />
+                </button>
+              </div>
+              <p className="wb-landing-cmd-hint" role={copyHint === 'failed' ? 'alert' : 'status'}>
+                {copyHint === 'copied'
+                  ? '已复制启动命令'
+                  : copyHint === 'failed'
+                    ? '复制失败，请手动选中上面那条命令复制。'
+                    : '想从源码跑的人用这条命令。'}
+              </p>
+              <p className="wb-landing-links">
+                <Link to="/coupon-guide">领券指南</Link>
+                <span className="wb-dot-sep" aria-hidden="true">
+                  ·
+                </span>
+                <Link to="/catalog">全部卡带</Link>
+                <span className="wb-dot-sep" aria-hidden="true">
+                  ·
+                </span>
+                <a href="https://github.com/alei37/cardradar-client" target="_blank" rel="noreferrer noopener">
+                  开源源码
+                </a>
+              </p>
+            </aside>
           </div>
-          <pre className="workbench-cmd">pnpm desktop -- --sync --open</pre>
-          <div className="wb-landing-actions">
-            <a
-              href="https://github.com/alei37/cardradar-client/releases/latest"
-              target="_blank"
-              rel="noreferrer noopener"
-              className="button button-primary"
-            >
-              <Download size={16} /> 下载安装程序（GitHub Releases）
-            </a>
-            <button
-              type="button"
-              className="button button-ghost"
-              onClick={() => void handleCopyDesktopCommand()}
-            >
-              <Copy size={16} /> {copyHint === 'copied' ? '已复制启动命令' : '复制源码启动命令'}
-            </button>
-            <Link to="/coupon-guide" className="button button-ghost">
-              查看领券指南
-            </Link>
-            <Link to="/catalog" className="button button-ghost">
-              逛逛全部卡带
-            </Link>
-            <a
-              href="https://github.com/alei37/cardradar-client"
-              target="_blank"
-              rel="noreferrer noopener"
-              className="button button-ghost"
-            >
-              查看开源仓库源码
-            </a>
-          </div>
-          <p className="wb-note">
-            Windows <code>.exe</code>、Linux <code>.deb</code>、macOS <code>.dmg</code>{' '}
-            开箱即用，安装包自带运行时，无需配置任何环境；上面那条命令是留给想从源码跑的人的。
-          </p>
-          {copyHint === 'failed' && (
-            <p className="wb-note" role="alert">
-              复制失败，请手动选择上方命令复制。
-            </p>
-          )}
         </div>
       </div>
     );
@@ -3653,7 +3692,7 @@ export function WorkbenchPage() {
                   )}
                   {activeEntry.ns2UpgradeHint && (
                     <p className="cabinet-callout is-hint">
-                      <SparkleHintIcon />
+                      <InfoHintIcon />
                       <span>NS2 升级提示：{activeEntry.ns2UpgradeHint}</span>
                     </p>
                   )}
@@ -4051,9 +4090,9 @@ export function WorkbenchPage() {
         </div>
       )}
 
-      <section className="wb-card wb-guardrails" aria-label="本机安全状态">
+      <section className="wb-guardrails" aria-label="本机安全状态">
         <div className="wb-guardrails-head">
-          <ShieldCheck size={16} /> 账号状态与安全底线
+          <ShieldCheck size={14} /> 本机状态与安全底线
         </div>
         <div className="wb-guard-pills">
           <span className="wb-guard-pill">
@@ -4085,16 +4124,13 @@ export function WorkbenchPage() {
   );
 }
 
-/** 轻量提示图标（避免为一个提示额外引入不常用图标）。 */
-function SparkleHintIcon() {
+/** 行内提示图标：一个干净的 i 指示符，不用装饰性星星。 */
+function InfoHintIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path
-        d="M12 3l1.9 5.6L19.5 10l-5.6 1.4L12 17l-1.9-5.6L4.5 10l5.6-1.4L12 3z"
-        stroke="currentColor"
-        strokeWidth="1.7"
-        strokeLinejoin="round"
-      />
+      <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M12 11.2v5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <circle cx="12" cy="8.1" r="0.95" fill="currentColor" />
     </svg>
   );
 }

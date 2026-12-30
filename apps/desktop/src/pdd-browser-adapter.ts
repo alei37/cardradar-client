@@ -113,12 +113,33 @@ const CLAIM_SUCCESS_PATTERN = /已领取|去使用|领取成功|已发放/;
 /** 页面级成功 toast（比「去使用」更窄，避免被页面上其它已领券卡片误命中）。 */
 const CLAIM_SUCCESS_TOAST_PATTERN = /领取成功|已发放|已放入券包|已存入/;
 
-const QR_SELECTORS = [
+/**
+ * 二维码元素选择器（按命中概率排序）。
+ *
+ * 实机抓包确认现网 `login.html` 切换「扫码登录」后的真实结构是
+ * `<img class="qr-code-box" src="data:image/png;base64,..." width="196" height="196">`，
+ * 所以把 `img.qr-code-box` 系列放在最前面；旧选择器保留兼容历史页面。
+ */
+/**
+ * 精准二维码等待选择器（用于 `waitForSelector`）。
+ *
+ * 不包含 `[class*="qr"] img` 这类容器后代选择器，避免弹窗里的顶部品牌 Logo
+ * （例如 `logo-img` 157×55px）在二维码尚未异步返回前就提前触发 `waitForSelector` 返回。
+ */
+const QR_WAIT_SELECTORS = [
+  'img.qr-code-box',
+  'img[class*="qr-code"]',
+  'img[class*="qrcode"]',
+  'img[class*="qr"]',
   'img.qr-img',
   '.qr-code img',
   'img[src*="qr"]',
   'canvas.qr-code',
   'img[alt*="二维码"]',
+];
+
+const QR_SELECTORS = [
+  ...QR_WAIT_SELECTORS,
   '[class*="qrcode"] img',
   '[class*="qr"] img',
 ];
@@ -191,6 +212,8 @@ export interface DesktopBrowserCookie {
 
 export interface DesktopElementHandle {
   screenshot(options: { encoding: 'base64'; type: 'png' }): Promise<string>;
+  /** 元素在页面上的尺寸；<80px 的图片通常是图标，不是二维码。可选（假 page 可不实现）。 */
+  boundingBox?(): Promise<{ width: number; height: number } | null>;
 }
 
 /** 子 frame（验证码 / 滑块经常嵌在 iframe 里，主文档读不到文案）。 */
@@ -211,10 +234,17 @@ export interface DesktopPage {
   $(selector: string): Promise<DesktopElementHandle | null>;
   click(selector: string): Promise<void>;
   setDefaultTimeout?(timeout: number): void;
+  /**
+   * 设置视口。可选：注入的假 page 可以不实现。
+   *
+   * 拼多多登录页按 800×600 的默认视口会把二维码 / 页签裁到首屏外，需要移动端视口。
+   */
+  setViewport?(viewport: { width: number; height: number; deviceScaleFactor?: number }): Promise<void>;
   close?(): Promise<void>;
   isClosed?(): boolean;
   waitForSelector?(selector: string, options?: { timeout?: number; visible?: boolean }): Promise<unknown>;
   frames?(): DesktopFrame[];
+  mainFrame?(): DesktopFrame;
 }
 
 /** 浏览器进程句柄：仅用于关停兜底强杀，不参与任何页面操作。 */
@@ -348,7 +378,11 @@ export function isSafeFreeClaimButton(text: string): boolean {
 
 const VERIFY_TEXT_RULES: ReadonlyArray<{ pattern: RegExp; reason: VerifyReason }> = [
   { pattern: /滑块验证|拖动滑块|请拖动滑块|滑块/, reason: 'slider' },
-  { pattern: /验证码(?!登录)|请完成验证|请输入验证码/, reason: 'captcha' },
+  // 排除登录页短信登录按钮自带文案（发送/获取/重发/短信/语音/手机验证码、验证码登录），不削弱真实图形/安全验证码识别。
+  {
+    pattern: /(?<!发送|获取|重发|短信|语音|手机)验证码(?!登录)|请完成验证|请输入(?:图形|图片)?验证码/,
+    reason: 'captcha',
+  },
   { pattern: /操作频繁|访问频繁|请求过于频繁/, reason: 'unusual_traffic' },
   { pattern: /安全验证|风险验证|风险校验|账号存在风险/, reason: 'risk_control' },
 ];
@@ -547,20 +581,21 @@ export function parseCouponCardsFromText(
     const title = sanitizeCouponTitle(titleLine);
     const status = parseCouponStatus(text);
     const { validFrom, validTo } = parseValidity(text, now);
+    const scope: CouponScope = /店铺券/.test(text)
+      ? 'shop'
+      : /(?:地区|区域|省|市)消费券/.test(text)
+        ? 'region'
+        : 'all';
+    const shopId: string | null = null;
     const hash = createHash('sha256')
       .update(
-        `${type}|${entry}|${title}|${parsed.kind}|${parsed.amount ?? ''}|${parsed.percent ?? ''}|${parsed.threshold}|${parsed.maxDiscount ?? ''}`,
+        `${type}|${entry}|${title}|${parsed.kind}|${parsed.amount ?? ''}|${parsed.percent ?? ''}|${parsed.threshold}|${parsed.maxDiscount ?? ''}|${scope}|${shopId ?? ''}|${validTo.slice(0, 10)}`,
       )
       .digest('hex')
       .slice(0, 12);
     const id = `${type}:${entry}:${hash}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    const scope: CouponScope = /店铺券/.test(text)
-      ? 'shop'
-      : /(?:地区|区域|省|市)消费券/.test(text)
-        ? 'region'
-        : 'all';
     out.push({
       id,
       type,
@@ -573,7 +608,7 @@ export function parseCouponCardsFromText(
       scope,
       scopeRefs: [],
       regionCode: null,
-      shopId: null,
+      shopId,
       validFrom,
       validTo,
       claimedAt: status === 'available' || status === 'used' ? now.toISOString() : null,
@@ -593,8 +628,18 @@ export function parseCouponCardsFromText(
 interface DomNodeLike {
   innerText?: string;
   textContent?: string | null;
+  tagName?: string;
+  children?: ArrayLike<unknown>;
   closest?: (selector: string) => DomNodeLike | null;
   setAttribute?: (name: string, value: string) => void;
+  getAttribute?: (name: string) => string | null;
+  getBoundingClientRect?: () => { width: number; height: number };
+  naturalWidth?: number;
+  naturalHeight?: number;
+  width?: number;
+  height?: number;
+  src?: string;
+  click?: () => void;
 }
 
 interface DomDocumentLike {
@@ -603,14 +648,138 @@ interface DomDocumentLike {
   querySelector?: (selector: string) => DomNodeLike | null;
 }
 
-function getDomDocument(): DomDocumentLike | null {
+/**
+ * 读取页面 `body.innerText`。
+ *
+ * ⚠️ 本函数会被 `page.evaluate` 序列化进浏览器隔离上下文执行：函数体必须 100% 自包含，
+ * 只能通过 `globalThis.document` 读 DOM，绝不引用任何外层函数或模块常量（否则真实
+ * Puppeteer 里会抛 `ReferenceError: xxx is not defined`）。
+ */
+function cardradarReadBodyText(): string {
   const globalWithDom = globalThis as unknown as { document?: DomDocumentLike };
-  return globalWithDom.document ?? null;
+  const doc = globalWithDom.document ?? null;
+  return doc?.body?.innerText ?? doc?.body?.textContent ?? '';
 }
 
-function cardradarReadBodyText(): string {
-  const doc = getDomDocument();
-  return doc?.body?.innerText ?? doc?.body?.textContent ?? '';
+/**
+ * 切到「扫码登录」页签（纯 DOM 操作）。
+ *
+ * 实机抓包确认现网 `login.html` 打开后默认停在「手机登录」页签（页面上 `imgs: []`、
+ * `canvases: 0`），二维码 `<img class="qr-code-box">` 要等点击「扫码登录」页签后才渲染。
+ * 这里只在**文案精确命中**页签、且不命中支付 / 下单等禁区文案时点一次，点不到就返回
+ * `false`，绝不点支付、下单、开通类按钮。
+ *
+ * 函数体自带正则与 `document` 读取（不依赖 DOM lib，也不依赖外层常量），这样被
+ * `page.evaluate` 序列化进页面后依然能独立运行。
+ */
+function cardradarSwitchToQrLoginTab(): boolean {
+  const tabPattern = /^(?:扫码登录|二维码登录|切换扫码登录)$/;
+  const unsafePattern =
+    /支付|付款|下单|购买|结算|开通|续费|自动扣费|试用|体验卡|省钱月卡|月卡|充值|积分兑换|兑\s*换|消耗\s*\d+\s*积分|立即抢购|去支付|绑定银行卡|实付|加购|加入购物车|购物车/i;
+  const holder = globalThis as unknown as { document?: DomDocumentLike };
+  const doc = holder.document;
+  if (!doc?.querySelectorAll) return false;
+  let nodes: ArrayLike<DomNodeLike>;
+  try {
+    nodes = doc.querySelectorAll('button, a, span, div');
+  } catch {
+    return false;
+  }
+  const limit = Math.min(nodes.length, 400);
+  // 两轮扫描：先点最内层叶子节点（`children.length === 0`），再退到父级容器。
+  // 现网页签常是 `<div><span>扫码登录</span></div>`，外层 div 文案也匹配，但点击事件
+  // 往往只绑在里层 span 上，先点叶子才不会白点一次。
+  for (const pass of ['leaf', 'container'] as const) {
+    for (let index = 0; index < limit; index += 1) {
+      const node = nodes[index];
+      if (!node) continue;
+      const tagName = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
+      const childCount = node.children?.length ?? 0;
+      const leaf = childCount === 0;
+      const leafLike =
+        leaf || tagName === 'button' || tagName === 'a' || tagName === 'span' || tagName === 'div';
+      if (!leafLike) continue;
+      if (pass === 'leaf' && !leaf) continue;
+      if (pass === 'container' && leaf) continue;
+      const text = (node.innerText ?? node.textContent ?? '').replace(/\s+/g, '');
+      if (!tabPattern.test(text)) continue;
+      if (unsafePattern.test(text)) continue;
+      if (typeof node.getBoundingClientRect === 'function') {
+        try {
+          const rect = node.getBoundingClientRect();
+          if (rect && (rect.width <= 0 || rect.height <= 0)) continue;
+        } catch {
+          // 读不到尺寸时按可见处理，交给点击结果兜底。
+        }
+      }
+      if (typeof node.click !== 'function') continue;
+      try {
+        node.click();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 从页面 `<img>` 的 `data:` 地址兜底取出二维码。
+ *
+ * `handle.screenshot()` 在无头模式裁切、元素尺寸为 0 或跨域 iframe 里会失败；而现网二维
+ * 码本身就是 `<img class="qr-code-box" src="data:image/png;base64,...">`，直接读 `src`
+ * 更可靠。只接受宽高均 `>= 80px` 的图片，避免把页面上的小图标当成二维码。
+ */
+function cardradarExtractQrDataUrl(selectors: readonly string[]): string | null {
+  const holder = globalThis as unknown as { document?: DomDocumentLike };
+  const doc = holder.document;
+  if (!doc?.querySelectorAll) return null;
+  const candidates = Array.isArray(selectors) ? selectors : [];
+  const dataUrlPattern = /^data:image\/(?:png|jpeg|webp);base64,/i;
+  for (const selector of candidates) {
+    if (typeof selector !== 'string' || !selector) continue;
+    let nodes: ArrayLike<DomNodeLike>;
+    try {
+      nodes = doc.querySelectorAll(selector);
+    } catch {
+      continue;
+    }
+    const limit = Math.min(nodes.length, 20);
+    for (let index = 0; index < limit; index += 1) {
+      const node = nodes[index];
+      if (!node) continue;
+      let src = '';
+      try {
+        src = typeof node.getAttribute === 'function' ? (node.getAttribute('src') ?? '') : (node.src ?? '');
+      } catch {
+        src = '';
+      }
+      if (!src || !dataUrlPattern.test(src)) continue;
+      let width = node.naturalWidth && node.naturalWidth > 0 ? node.naturalWidth : (node.width ?? 0);
+      let height = node.naturalHeight && node.naturalHeight > 0 ? node.naturalHeight : (node.height ?? 0);
+      if ((width < 80 || height < 80) && typeof node.getBoundingClientRect === 'function') {
+        try {
+          const rect = node.getBoundingClientRect();
+          if (rect) {
+            width = Math.max(width, Number(rect.width) || 0);
+            height = Math.max(height, Number(rect.height) || 0);
+          }
+        } catch {
+          // 尺寸读不到时继续用属性值判断。
+        }
+      }
+      if (width < 80 || height < 80) {
+        const attrWidth = Number(node.getAttribute?.('width') ?? NaN);
+        const attrHeight = Number(node.getAttribute?.('height') ?? NaN);
+        if (Number.isFinite(attrWidth)) width = Math.max(width, attrWidth);
+        if (Number.isFinite(attrHeight)) height = Math.max(height, attrHeight);
+      }
+      if (!(width >= 80) || !(height >= 80)) continue;
+      return src;
+    }
+  }
+  return null;
 }
 
 /**
@@ -620,18 +789,28 @@ function cardradarReadBodyText(): string {
  * 被复用成「开通月卡」。点击前必须重新读一次实时文案再校验。
  */
 function cardradarReadElementText(selector: string): string {
-  const doc = getDomDocument();
+  // 自包含：被 page.evaluate 序列化进浏览器后不能依赖模块作用域。
+  const globalWithDom = globalThis as unknown as { document?: DomDocumentLike };
+  const doc = globalWithDom.document ?? null;
   const target = typeof selector === 'string' ? (doc?.querySelector?.(selector) ?? null) : null;
   if (!target) return '';
   return (target.innerText ?? target.textContent ?? '').replace(/\s+/g, ' ').trim();
 }
 
-/** 一次性扫描常见验证码 / 滑块容器，返回命中的选择器列表（DOM 指纹）。 */
-function cardradarDetectVerificationWidgets(): string[] {
-  const doc = getDomDocument();
+/**
+ * 一次性扫描常见验证码 / 滑块容器，返回命中的选择器列表（DOM 指纹）。
+ *
+ * 选择器必须由调用方以参数传入（`page.evaluate(fn, [...VERIFY_WIDGET_SELECTORS])`）：
+ * 序列化进浏览器后模块常量是不存在的，直接引用会被 catch 吞掉、导致第三层安全红线失效。
+ */
+function cardradarDetectVerificationWidgets(selectors: readonly string[]): string[] {
+  const globalWithDom = globalThis as unknown as { document?: DomDocumentLike };
+  const doc = globalWithDom.document ?? null;
   if (!doc?.querySelector) return [];
+  const candidates = Array.isArray(selectors) ? selectors : [];
   const hits: string[] = [];
-  for (const selector of VERIFY_WIDGET_SELECTORS) {
+  for (const selector of candidates) {
+    if (typeof selector !== 'string' || !selector) continue;
     try {
       if (doc.querySelector(selector)) hits.push(selector);
     } catch {
@@ -642,7 +821,9 @@ function cardradarDetectVerificationWidgets(): string[] {
 }
 
 function cardradarCollectCouponCards(): string[] {
-  const doc = getDomDocument();
+  // 自包含：被 page.evaluate 序列化进浏览器后不能依赖模块作用域。
+  const globalWithDom = globalThis as unknown as { document?: DomDocumentLike };
+  const doc = globalWithDom.document ?? null;
   if (!doc) return [];
   const seen = new Set<string>();
   const out: string[] = [];
@@ -678,7 +859,9 @@ interface ClaimCandidate {
 }
 
 function cardradarCollectClaimCandidates(): ClaimCandidate[] {
-  const doc = getDomDocument();
+  // 自包含：被 page.evaluate 序列化进浏览器后不能依赖模块作用域。
+  const globalWithDom = globalThis as unknown as { document?: DomDocumentLike };
+  const doc = globalWithDom.document ?? null;
   if (!doc) return [];
   const nodes = doc.querySelectorAll(
     'button, [role="button"], a, [class*="btn"], [class*="button"], [class*="coupon"] [class*="btn"]',
@@ -713,7 +896,9 @@ interface PriceBaselineRaw {
 }
 
 function cardradarReadPriceBaseline(): PriceBaselineRaw {
-  const doc = getDomDocument();
+  // 自包含：被 page.evaluate 序列化进浏览器后不能依赖模块作用域。
+  const globalWithDom = globalThis as unknown as { document?: DomDocumentLike };
+  const doc = globalWithDom.document ?? null;
   const text = doc?.body?.innerText ?? doc?.body?.textContent ?? '';
   const pick = (patterns: RegExp[]): number | null => {
     for (const pattern of patterns) {
@@ -838,6 +1023,10 @@ export interface DesktopChromiumAdapterOptions {
   executablePath?: string;
   headless?: boolean;
   onNotify?: (payload: LocalNotification) => void;
+  /** 点击领券后异步收敛轮询间隔（毫秒）；默认 250ms。 */
+  claimOutcomePollIntervalMs?: number;
+  /** 点击领券后最大轮询次数；默认 4 次。 */
+  claimOutcomeMaxPolls?: number;
 }
 
 export class DesktopChromiumAdapter implements PddCoreAdapter {
@@ -858,6 +1047,8 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   private readonly pageTimeoutMs: number;
   private readonly lockStaleMs: number;
   private readonly lockHeartbeatMs: number;
+  private readonly claimOutcomePollIntervalMs: number;
+  private readonly claimOutcomeMaxPolls: number;
   private browser: DesktopBrowser | null = null;
   private page: DesktopPage | null = null;
   private lock: ProfileLock | null = null;
@@ -879,6 +1070,18 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     this.lockStaleMs = options.lockStaleMs ?? 90_000;
     this.lockHeartbeatMs =
       options.lockHeartbeatMs ?? Math.max(1_000, Math.floor(this.lockStaleMs / 3));
+    this.claimOutcomePollIntervalMs =
+      typeof options.claimOutcomePollIntervalMs === 'number' &&
+      Number.isFinite(options.claimOutcomePollIntervalMs) &&
+      options.claimOutcomePollIntervalMs >= 0
+        ? Math.floor(options.claimOutcomePollIntervalMs)
+        : 250;
+    this.claimOutcomeMaxPolls =
+      typeof options.claimOutcomeMaxPolls === 'number' &&
+      Number.isFinite(options.claimOutcomeMaxPolls) &&
+      options.claimOutcomeMaxPolls >= 0
+        ? Math.floor(options.claimOutcomeMaxPolls)
+        : 4;
     this.machine = new SessionMachine({
       now: this.now,
       qrTtlMs: options.qrTtlMs ?? 120_000,
@@ -961,11 +1164,11 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     this.browser = null;
     this.launchingPromise = null;
     if (!browser) return;
-    forgetBrowser(browser);
     try {
       await browser.close();
+      forgetBrowser(browser);
     } catch {
-      // 忽略浏览器关闭失败，调用方继续释放锁。
+      // 关闭失败时保留进程句柄，供 CLI 异常退出时兜底强杀。
     }
   }
 
@@ -1036,6 +1239,8 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     try {
       const page = await browser.newPage();
       page.setDefaultTimeout?.(this.pageTimeoutMs);
+      // 移动端视口：默认 800×600 会把登录页的「扫码登录」页签与二维码裁到首屏之外。
+      await page.setViewport?.({ width: 430, height: 860, deviceScaleFactor: 2 });
       this.page = page;
       return { browser, page };
     } catch (error) {
@@ -1043,11 +1248,11 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
       const broken = this.browser;
       this.browser = null;
       if (broken) {
-        forgetBrowser(broken);
         try {
           await broken.close();
+          forgetBrowser(broken);
         } catch {
-          // 忽略关闭失败，继续释放锁。
+          // 关闭失败时保留进程句柄，供 CLI 异常退出时兜底强杀。
         }
       }
       await this.releaseLock();
@@ -1173,28 +1378,42 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
   private async collectVerificationHints(page: DesktopPage): Promise<string[]> {
     const hints: string[] = [];
     let frames: DesktopFrame[] = [];
+    let mainFrame: DesktopFrame | null = null;
     try {
       frames = page.frames?.() ?? [];
+      mainFrame = page.mainFrame?.() ?? null;
     } catch {
       frames = [];
     }
     for (const frame of frames.slice(0, 6)) {
+      if (mainFrame && frame === mainFrame) continue;
       try {
         if (typeof frame.text === 'function') {
           const text = await frame.text();
           if (typeof text === 'string' && text.trim()) hints.push(text);
           continue;
         }
+        if (typeof frame.evaluate === 'function') {
+          const text = await frame.evaluate(cardradarReadBodyText);
+          if (typeof text === 'string' && text.trim()) hints.push(text);
+          continue;
+        }
         if (typeof frame.content === 'function') {
           const content = await frame.content();
-          if (typeof content === 'string' && content.trim()) hints.push(content.replace(/<[^>]+>/g, ' '));
+          if (typeof content === 'string' && content.trim()) {
+            const visible = content
+              .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+              .replace(/<[^>]+>/g, ' ')
+              .trim();
+            if (visible) hints.push(visible);
+          }
         }
       } catch {
         // 子 frame 已分离 / 跨域时读不到，跳过。
       }
     }
     try {
-      const widgets = await page.evaluate(cardradarDetectVerificationWidgets);
+      const widgets = await page.evaluate(cardradarDetectVerificationWidgets, [...VERIFY_WIDGET_SELECTORS]);
       if (Array.isArray(widgets)) {
         for (const selector of widgets) {
           if (typeof selector === 'string' && selector.trim()) {
@@ -1234,17 +1453,13 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     return null;
   }
 
-  private async captureQrImage(page: DesktopPage): Promise<string | null> {
-    if (page.waitForSelector) {
-      try {
-        await page.waitForSelector(QR_SELECTORS.join(', '), {
-          timeout: Math.min(this.pageTimeoutMs, 8_000),
-          visible: true,
-        });
-      } catch {
-        // 继续按选择器逐个查找；找不到时由调用方返回 PAGE_SHAPE_CHANGED。
-      }
-    }
+  /**
+   * 截取页面上的二维码。
+   *
+   * 先按选择器逐个 `screenshot`；截不到（无头裁切、元素尺寸为 0、跨域）时，再读一次匹配
+   * `<img>` 的 `data:image/...;base64,` src 作为兜底——现网二维码本身就是一个 data URL。
+   */
+  private async captureQrImageOnce(page: DesktopPage): Promise<string | null> {
     for (const selector of QR_SELECTORS) {
       let handle: DesktopElementHandle | null = null;
       try {
@@ -1253,13 +1468,60 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         handle = null;
       }
       if (!handle) continue;
+      // 小图标（宽或高 <80px）不可能是二维码：直接跳过，避免截到角标 / logo。
+      if (typeof handle.boundingBox === 'function') {
+        let box: { width: number; height: number } | null = null;
+        try {
+          box = await handle.boundingBox();
+        } catch {
+          box = null;
+        }
+        if (!box || !(box.width >= 80) || !(box.height >= 80)) continue;
+      }
       try {
         const base64 = await handle.screenshot({ encoding: 'base64', type: 'png' });
         if (typeof base64 === 'string' && base64.length > 0) {
           return `data:image/png;base64,${base64}`;
         }
       } catch {
-        // 换下一个候选选择器。
+        // 截图失败：换下一个候选选择器，最后走数据 URL 兜底。
+      }
+    }
+    try {
+      const dataUrl = await page.evaluate(cardradarExtractQrDataUrl, [...QR_SELECTORS]);
+      if (
+        typeof dataUrl === 'string' &&
+        /^data:image\/(?:png|jpeg|webp);base64,/i.test(dataUrl)
+      ) {
+        return dataUrl;
+      }
+    } catch {
+      // 页面正在跳转时 evaluate 可能失败，按「没找到二维码」返回。
+    }
+    return null;
+  }
+
+  private async captureQrImage(page: DesktopPage, waitTimeoutMs: number): Promise<string | null> {
+    let selectorAppeared = false;
+    if (page.waitForSelector && waitTimeoutMs > 0) {
+      try {
+        await page.waitForSelector(QR_WAIT_SELECTORS.join(', '), {
+          timeout: waitTimeoutMs,
+          visible: true,
+        });
+        selectorAppeared = true;
+      } catch {
+        // 继续按选择器逐个查找；找不到时由调用方返回 PAGE_SHAPE_CHANGED。
+      }
+    }
+    const first = await this.captureQrImageOnce(page);
+    if (first) return first;
+    // 二维码节点刚挂载但图片还在异步解码时，做最多 3 次短等待重取（仅在主等待阶段启用）。
+    if (selectorAppeared && waitTimeoutMs >= 2_000) {
+      for (let retry = 0; retry < 3; retry += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const next = await this.captureQrImageOnce(page);
+        if (next) return next;
       }
     }
     return null;
@@ -1301,7 +1563,22 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
           return { ok: true, value: this.enterLoggedIn(label) };
         }
 
-        const qrImage = await this.captureQrImage(page);
+        // 现网登录页默认停在「手机登录」页签，二维码要切到「扫码登录」后才渲染：
+        // 先快速看一眼（页面本身已有二维码就不多点一次），没有再点页签。
+        let qrImage = await this.captureQrImage(page, 1_500);
+        if (!qrImage) {
+          let switched = false;
+          try {
+            switched = (await page.evaluate(cardradarSwitchToQrLoginTab)) === true;
+          } catch {
+            switched = false;
+          }
+          if (switched) {
+            // 点完页签立刻复查验证页：出现安全验证必须马上停手（红线）。
+            await this.assertNoVerification(page);
+            qrImage = await this.captureQrImage(page, Math.min(this.pageTimeoutMs, 8_000));
+          }
+        }
         if (!qrImage) throw new PageShapeChangedError('登录页未找到二维码，可能页面结构已变化');
         await this.assertNoVerification(page);
         return { ok: true, value: this.machine.start(qrImage) };
@@ -1338,9 +1615,9 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         }
 
         const cookies = await this.readCookies(browser);
-        const currentUrl = page.url();
-        const leftLoginPage = currentUrl.length > 0 && !currentUrl.includes('/login');
-        if (this.hasLoginCookie(cookies) || leftLoginPage) {
+        // P0-1：登录判定必须以有效登录 Cookie 为硬前提；不能仅凭 URL 离开 /login
+        // 就认为已登录（chrome-error://、about:blank 或未登录跳转都可能误判）。
+        if (this.hasLoginCookie(cookies)) {
           const label = this.accountLabelFromCookies(cookies) ?? 'pdd***xx';
           return { ok: true, value: this.enterLoggedIn(label) };
         }
@@ -1509,7 +1786,21 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         await this.assertNoVerification(page);
 
         // P0-6：点击后复核结果，未确认成功一律按 failed 返回，绝不伪造 claimed。
-        const outcome = await this.verifyClaimOutcome(page, target, entry, couponId);
+        // P0-2：真实 XHR / toast 存在 300–1000ms 延迟；无信号时在可控窗口内短轮询，
+        // 出现成功或明确失败提示立即返回。
+        let outcome = await this.verifyClaimOutcome(page, target, entry, couponId);
+        if (!outcome.confirmed && !outcome.failureSignal) {
+          for (
+            let poll = 0;
+            poll < this.claimOutcomeMaxPolls && this.claimOutcomePollIntervalMs > 0;
+            poll += 1
+          ) {
+            await this.waitForClaimOutcomePoll(page, this.claimOutcomePollIntervalMs);
+            await this.assertNoVerification(page);
+            outcome = await this.verifyClaimOutcome(page, target, entry, couponId);
+            if (outcome.confirmed || outcome.failureSignal) break;
+          }
+        }
         if (!outcome.confirmed) {
           return {
             ok: true,
@@ -1557,6 +1848,21 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     }
   }
 
+  /** 领券结果轮询等待：优先页面自身的异步等待能力，否则退回定时器。 */
+  private async waitForClaimOutcomePoll(page: DesktopPage, ms: number): Promise<void> {
+    if (ms <= 0) return;
+    const pageWithWait = page as DesktopPage & { waitForTimeout?: (delay: number) => Promise<unknown> };
+    if (typeof pageWithWait.waitForTimeout === 'function') {
+      try {
+        await pageWithWait.waitForTimeout(ms);
+        return;
+      } catch {
+        // 页面正在跳转时等待可能失败，退回定时器继续轮询。
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   /**
    * P0-6：点击后结果复核。
    *
@@ -1569,7 +1875,12 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
     target: ClaimCandidate,
     entry: ClaimEntry,
     couponId: string,
-  ): Promise<{ confirmed: boolean; coupon: CouponItem | null; message: string }> {
+  ): Promise<{
+    confirmed: boolean;
+    coupon: CouponItem | null;
+    message: string;
+    failureSignal: boolean;
+  }> {
     let bodyText = '';
     try {
       bodyText = await this.readBodyText(page);
@@ -1597,6 +1908,7 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         confirmed: false,
         coupon: null,
         message: `页面提示「${failure}」，本次领券未确认成功，已按失败处理`,
+        failureSignal: true,
       };
     }
     if (!successSignal) {
@@ -1604,6 +1916,7 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
         confirmed: false,
         coupon: null,
         message: '点击后未检测到成功信号（未出现「已领取 / 去使用 / 领取成功」），已按失败处理',
+        failureSignal: false,
       };
     }
 
@@ -1619,7 +1932,7 @@ export class DesktopChromiumAdapter implements PddCoreAdapter {
           requiresVerify: false,
         }
       : null;
-    return { confirmed: true, coupon, message: '已领取免费优惠券' };
+    return { confirmed: true, coupon, message: '已领取免费优惠券', failureSignal: false };
   }
 
   private buildClaimResult(

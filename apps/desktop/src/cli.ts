@@ -84,16 +84,33 @@ function readRestartToken(): string | null {
   return RESTART_TOKEN_RE.test(raw) ? raw : null;
 }
 
-/** 安装根目录：从入口文件向上寻找 Git 工作副本 / pnpm workspace 根，便于更新引擎识别安装形态。 */
-function resolveAppRoot(entry: string): string {
+/** 目录是否为 CardRadar 仓库 / 客户端根（必须含匹配 name 的 package.json）。 */
+function isCardRadarAppRoot(dir: string): boolean {
+  const packagePath = path.join(dir, 'package.json');
+  if (!fs.existsSync(packagePath)) return false;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as { name?: unknown };
+    return pkg.name === 'cardradar' || pkg.name === 'cardradar-client';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 安装根目录：从入口文件向上寻找 Git 工作副本 / pnpm workspace 根，便于更新引擎识别安装形态。
+ *
+ * 只有 package.json 的 name 明确为 `cardradar` 或 `cardradar-client` 的目录才认作仓库根，
+ * 绝不把用户其它无关的 `.git` 仓库当作更新目标。
+ */
+export function resolveAppRoot(entry: string): string {
   let current = path.dirname(path.resolve(entry));
   for (let depth = 0; depth < 6; depth += 1) {
-    if (
+    const hasMarker =
       fs.existsSync(path.join(current, '.git')) ||
       fs.existsSync(path.join(current, 'pnpm-workspace.yaml')) ||
       fs.existsSync(path.join(current, 'portable.json')) ||
-      fs.existsSync(path.join(current, 'cardradar-portable.json'))
-    ) {
+      fs.existsSync(path.join(current, 'cardradar-portable.json'));
+    if (hasMarker && isCardRadarAppRoot(current)) {
       return current;
     }
     const parent = path.dirname(current);
@@ -102,7 +119,7 @@ function resolveAppRoot(entry: string): string {
   }
   // 兜底：入口目录自身就是一个解压即用的发行目录（便携包 / 已暂存的新版本）。
   const entryDir = path.dirname(path.resolve(entry));
-  if (fs.existsSync(path.join(entryDir, 'package.json'))) return entryDir;
+  if (isCardRadarAppRoot(entryDir)) return entryDir;
   return process.cwd();
 }
 
@@ -349,15 +366,27 @@ export function openBrowser(url: string, options: OpenBrowserOptions = {}): void
   openDefaultBrowser(url, platform);
 }
 
+function isCliEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return fs.realpathSync(path.resolve(entry)) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
 const args = parseArgs(process.argv.slice(2));
 
-if (args.help) {
-  console.log(HELP_TEXT);
-  process.exit(0);
-}
-if (args.version) {
-  console.log(readVersion());
-  process.exit(0);
+if (isCliEntrypoint()) {
+  if (args.help) {
+    console.log(HELP_TEXT);
+    process.exit(0);
+  }
+  if (args.version) {
+    console.log(readVersion());
+    process.exit(0);
+  }
 }
 
 async function main(): Promise<void> {
@@ -552,6 +581,7 @@ async function main(): Promise<void> {
       console.error(`[desktop] 关停过程出错：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       clearTimeout(fallbackTimer);
+      forceKillDesktopBrowsers();
     }
     process.exit(0);
   };
@@ -580,6 +610,7 @@ async function main(): Promise<void> {
       console.error(`[desktop] 重启前关停出错：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       clearTimeout(fallbackTimer);
+      forceKillDesktopBrowsers();
     }
     try {
       const fallbackEntry = resolveCliEntry();
@@ -612,9 +643,23 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
+  // 异常退出兜底：绝不留下占用 Profile 目录的孤儿 Chromium。
+  process.on('uncaughtException', (error) => {
+    console.error('[desktop] 未捕获异常：', error instanceof Error ? error.message : error);
+    forceKillDesktopBrowsers();
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[desktop] 未处理的 Promise 拒绝：', reason instanceof Error ? reason.message : reason);
+    forceKillDesktopBrowsers();
+    process.exit(1);
+  });
 }
 
-main().catch((error) => {
-  console.error('[desktop] 启动失败：', error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+if (isCliEntrypoint()) {
+  main().catch((error) => {
+    console.error('[desktop] 启动失败：', error instanceof Error ? error.message : error);
+    forceKillDesktopBrowsers();
+    process.exit(1);
+  });
+}

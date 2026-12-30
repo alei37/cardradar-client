@@ -1,0 +1,133 @@
+import groovy.json.JsonSlurper
+
+apply plugin: 'com.android.application'
+apply plugin: 'kotlin-android'
+
+// ---------------------------------------------------------------------------
+// 版本号：支持 -PversionName / -PversionCode 覆盖，默认读 apps/mobile/package.json
+// ---------------------------------------------------------------------------
+
+def packageJsonFile = file('../../package.json')
+def jsonVersionName = '0.1.0'
+def jsonVersionCode = 1
+if (packageJsonFile.exists()) {
+    try {
+        def pkg = new JsonSlurper().parseText(packageJsonFile.text)
+        if (pkg.version) {
+            jsonVersionName = pkg.version.toString()
+            def numbers = jsonVersionName.tokenize('.-').findAll { it ==~ /\d+/ }.collect { it.toInteger() }
+            if (!numbers.isEmpty()) {
+                def major = numbers[0]
+                def minor = numbers.size() > 1 ? numbers[1] : 0
+                def patch = numbers.size() > 2 ? numbers[2] : 0
+                jsonVersionCode = Math.max(1, major * 10000 + minor * 100 + patch)
+            }
+        }
+    } catch (Exception ignored) {
+        logger.info("package.json 解析失败，版本号回退 ${jsonVersionName}/${jsonVersionCode}")
+    }
+}
+def appVersionName = project.hasProperty('versionName') ? project.property('versionName').toString() : jsonVersionName
+def appVersionCode = project.hasProperty('versionCode') ? project.property('versionCode').toString().toInteger() : jsonVersionCode
+
+// ---------------------------------------------------------------------------
+// Release 签名：有 CARDRADAR_KEYSTORE_PATH 且文件存在就用正式 keystore，
+// 否则回退 debug 签名，保证 CI 未配秘钥时也能产出可直接安装的 APK。
+// ---------------------------------------------------------------------------
+
+def keystorePath = System.getenv('CARDRADAR_KEYSTORE_PATH')
+def releaseKeystoreFile = (keystorePath != null && !keystorePath.trim().isEmpty()) ? file(keystorePath.trim()) : null
+def hasReleaseKeystore = releaseKeystoreFile != null && releaseKeystoreFile.isFile()
+
+android {
+    namespace "cc.cardradar.mobile"
+    compileSdk rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "cc.cardradar.mobile"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode appVersionCode
+        versionName appVersionName
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions {
+        jvmTarget = '21'
+    }
+    signingConfigs {
+        release {
+            if (hasReleaseKeystore) {
+                storeFile releaseKeystoreFile
+                storePassword System.getenv('CARDRADAR_KEYSTORE_PASSWORD') ?: ''
+                keyAlias System.getenv('CARDRADAR_KEY_ALIAS') ?: ''
+                keyPassword System.getenv('CARDRADAR_KEY_PASSWORD') ?: ''
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // 没配正式 keystore 时用 debug 签名兜底：CI 永远能产出可直接安装的 APK。
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release 前资源哨检：没有 Capacitor 同步进来的前端资源就拒绝出包，避免白屏 APK。
+// ---------------------------------------------------------------------------
+
+tasks.register('verifyReleaseWebAssets') {
+    doLast {
+        def indexHtml = file('src/main/assets/public/index.html')
+        if (!indexHtml.isFile()) {
+            throw new GradleException('缺少前端资源 assets/public/index.html，请先执行 pnpm build && npx cap sync android')
+        }
+    }
+}
+
+tasks.matching { it.name == 'preReleaseBuild' || it.name == 'mergeReleaseAssets' }.configureEach {
+    dependsOn 'verifyReleaseWebAssets'
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation "androidx.core:core-ktx:$androidxCoreVersion"
+    implementation "androidx.work:work-runtime-ktx:$androidxWorkVersion"
+    implementation "com.google.android.material:material:$materialVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}

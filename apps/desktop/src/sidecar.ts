@@ -11,6 +11,7 @@
  * 5. 不包含任何支付、加购、下单、自动兑换积分能力。
  */
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,7 +51,7 @@ import {
   type PublicSnapshot,
 } from '@cardradar/local-db';
 import { pickDefaultVariant, round2, type CardType } from '@cardradar/shared';
-import { DesktopChromiumAdapter } from './pdd-browser-adapter.js';
+import { DesktopChromiumAdapter, forceKillDesktopBrowsers } from './pdd-browser-adapter.js';
 import { ClientUpdater } from './updater.js';
 
 export interface WishlistItem {
@@ -179,6 +180,10 @@ export interface DesktopSidecarOptions {
   updater?: ClientUpdater;
   /** 应用更新后需要重启时的回调（CLI 用它优雅关停并拉起新版本）。 */
   onRequestRestart?: () => void | Promise<void>;
+  /** 仅测试用：显式允许 http / 本机地址的 Webhook（生产必须保持关闭）。 */
+  allowUnsafeWebhook?: boolean;
+  /** 仅测试 / 自定义环境注入的 DNS 解析实现；返回目标主机解析到的全部 IP。 */
+  resolveHostImpl?: (hostname: string) => Promise<string[]>;
 }
 
 /** 桌面端选项的兼容别名。 */
@@ -247,6 +252,11 @@ const couponItemSchema = z.object({
 
 const walletPutSchema = z.object({
   accountLabel: z.string().min(1).max(60).default('本机券包'),
+  items: z.array(couponItemSchema).max(100),
+});
+
+const walletReadSchema = z.object({
+  accountLabel: z.string().min(1).max(60),
   items: z.array(couponItemSchema).max(100),
 });
 
@@ -354,6 +364,123 @@ const DEFAULT_CLAIM_POLICY: ClaimQueuePolicy = {
 const CLAIM_HISTORY_LIMIT = 100;
 const PDD_NEED_VERIFY_MESSAGE = '需要人工完成拼多多安全验证，已暂停自动操作';
 
+/**
+ * `/api/local/sync` 的瞬时网络重试节奏：最多 3 次尝试（首试 + 2 次重试），
+ * 退避 300ms / 900ms。只针对网络异常与临时 502/503/504，业务 4xx 一律不重试。
+ */
+const SYNC_RETRY_DELAYS_MS: readonly number[] = [0, 300, 900];
+
+/** 可重试的临时网关错误（云端重启 / 反代抖动）。 */
+function isTransientHttpStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+/**
+ * 瞬时网络异常判定。
+ *
+ * Node 的 `fetch` 在 DNS 抖动、连接被重置、代理断流时抛 `TypeError: fetch failed`
+ * （底层原因在 `error.cause`），`AbortSignal.timeout()` 触发时抛 `TimeoutError` /
+ * `AbortError`。这三类都值得短退避重试一次。
+ */
+function isTransientNetworkFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof TypeError) return true;
+  if (error instanceof Error) {
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') return true;
+    if (
+      /fetch failed|network|timed?\s?out|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up/i.test(
+        error.message,
+      )
+    ) {
+      return true;
+    }
+    if (error.cause) return isTransientNetworkFailure(error.cause);
+  }
+  return false;
+}
+
+/** 把网络异常整理成可读的中文细节（含底层 cause，绝不包含任何凭证）。 */
+function describeNetworkFailure(error: unknown): string {
+  if (error instanceof Error) {
+    const cause =
+      error.cause instanceof Error && error.cause.message ? `（${error.cause.message}）` : '';
+    const message = error.message?.trim() || '网络请求失败';
+    return `${message}${cause}`;
+  }
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  return '网络请求失败';
+}
+
+function waitMs(ms: number): Promise<void> {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+const SYNC_MAX_REDIRECTS = 5;
+const SYNC_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+class UnsafeSyncRedirectError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsafeSyncRedirectError';
+  }
+}
+
+class UnsafeResolvedHostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsafeResolvedHostError';
+  }
+}
+
+/**
+ * P1-1：同步请求禁用自动重定向，手工跟随 301/302/303/307/308（最多 5 跳），
+ * 并且**每一跳**都必须重新通过 `isSafeSyncTarget` 校验，防止公网地址 302 到内网 / 云元数据。
+ */
+async function fetchSnapshotWithSafeRedirects(
+  fetchImpl: typeof fetch,
+  initialUrl: string,
+  configuredCloudApiBase: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  validateHop: (url: string) => Promise<void>,
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  let redirects = 0;
+  for (;;) {
+    await validateHop(currentUrl);
+    const response = await fetchImpl(currentUrl, {
+      headers,
+      signal,
+      redirect: 'manual',
+    });
+    if (!SYNC_REDIRECT_STATUSES.has(response.status)) return response;
+    const location = response.headers.get('location');
+    if (!location) return response;
+    try {
+      await response.body?.cancel();
+    } catch {
+      // 取消重定向响应体失败不影响后续校验 / 请求。
+    }
+    if (redirects >= SYNC_MAX_REDIRECTS) {
+      throw new UnsafeSyncRedirectError(`云端快照重定向次数过多（最多 ${SYNC_MAX_REDIRECTS} 跳）`);
+    }
+    let nextUrl: string;
+    try {
+      nextUrl = new URL(location, currentUrl).toString();
+    } catch {
+      throw new UnsafeSyncRedirectError('云端快照重定向地址不合法');
+    }
+    if (!isSafeSyncTarget(nextUrl, configuredCloudApiBase)) {
+      throw new UnsafeSyncRedirectError('重定向目标不在允许范围内：禁止跳转到内网 / 回环 / 云元数据地址');
+    }
+    currentUrl = nextUrl;
+    redirects += 1;
+  }
+}
+
 const sessionActionSchema = z.object({
   action: z.enum(['start_qr', 'mark_scanned', 'mark_logged_in', 'mark_need_verify', 'resolve_verify', 'logout']),
   accountLabel: z.string().max(40).optional(),
@@ -372,6 +499,15 @@ function timingSafeMatch(supplied: string, expected: string): boolean {
  * 文件损坏（半截写入、磁盘故障、被手工改坏）时**先备份**为 `*.corrupt-<ts>` 再回退
  * 空值：既不会把用户数据静默丢掉，也不会让坏文件每次读取都再复制一份。
  */
+function backupCorruptJsonFile(filePath: string): void {
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    fs.renameSync(filePath, `${filePath}.corrupt-${stamp}`);
+  } catch {
+    // 备份失败也不能阻塞本地接口，最多下次读取再尝试一次。
+  }
+}
+
 function readJsonFile<T>(filePath: string, fallback: T): T {
   let raw: string;
   try {
@@ -383,12 +519,7 @@ function readJsonFile<T>(filePath: string, fallback: T): T {
   try {
     return JSON.parse(raw) as T;
   } catch {
-    try {
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      fs.renameSync(filePath, `${filePath}.corrupt-${stamp}`);
-    } catch {
-      // 备份失败也不能阻塞本地接口，最多下次读取再尝试一次。
-    }
+    backupCorruptJsonFile(filePath);
     return fallback;
   }
 }
@@ -418,25 +549,132 @@ export function normalizeCloudApiBase(raw: string): string | null {
   }
 }
 
-/** 私有 / 回环 / 链路本地（含云元数据）主机名判定。 */
+function parseIpv4Parts(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (!Number.isInteger(value) || value > 255) return null;
+    octets.push(value);
+  }
+  return octets as [number, number, number, number];
+}
+
+function isPrivateIpv4(a: number, b: number, _c: number, _d: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true; // 链路本地 / 云元数据 169.254.169.254
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // 224.0.0.0/4 多播 + 240.0.0.0/4 保留
+  return false;
+}
+
+/** 把 IPv6（含压缩写法与点分十进制 / 16 进制 IPv4 映射）展开成 16 字节。 */
+function parseIpv6Bytes(hostname: string): number[] | null {
+  let host = hostname;
+  const zoneAt = host.indexOf('%');
+  if (zoneAt >= 0) host = host.slice(0, zoneAt);
+  if (!host.includes(':')) return null;
+  const lastColon = host.lastIndexOf(':');
+  if (lastColon < 0) return null;
+  const tail = host.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const ipv4 = parseIpv4Parts(tail);
+    if (!ipv4) return null;
+    const high = ((ipv4[0] << 8) | ipv4[1]).toString(16);
+    const low = ((ipv4[2] << 8) | ipv4[3]).toString(16);
+    host = `${host.slice(0, lastColon + 1)}${high}:${low}`;
+  }
+  const parseGroups = (part: string): number[] | null => {
+    if (part === '') return [];
+    if (part.includes('::')) return null;
+    const out: number[] = [];
+    for (const segment of part.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/i.test(segment)) return null;
+      out.push(Number.parseInt(segment, 16));
+    }
+    return out;
+  };
+  const sections = host.split('::');
+  if (sections.length > 2) return null;
+  let groups: number[];
+  if (sections.length === 2) {
+    const left = parseGroups(sections[0] ?? '');
+    const right = parseGroups(sections[1] ?? '');
+    if (!left || !right) return null;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    const all = parseGroups(sections[0] ?? '');
+    if (!all || all.length !== 8) return null;
+    groups = all;
+  }
+  const bytes: number[] = [];
+  for (const group of groups) {
+    bytes.push((group >> 8) & 0xff, group & 0xff);
+  }
+  return bytes;
+}
+
+/** 私有 / 回环 / 链路本地（含云元数据 / IPv6 私有段 / 多播保留段）主机名判定。 */
 function isPrivateHostname(hostname: string): boolean {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
-  if (host === '::1' || host === '::' || host === '0.0.0.0') return true;
   if (host === 'metadata.google.internal' || host === 'metadata' || host === 'instance-data') return true;
-  // IPv6 映射的 IPv4（::ffff:127.0.0.1）
-  const mapped = host.startsWith('::ffff:') ? host.slice(7) : host;
-  const octets = mapped.split('.');
-  if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part))) {
-    const [a, b] = octets.map(Number) as [number, number, number, number];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // 链路本地 / 云元数据 169.254.169.254
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+
+  const ipv4 = parseIpv4Parts(host);
+  if (ipv4) return isPrivateIpv4(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+
+  const bytes = parseIpv6Bytes(host);
+  if (bytes) {
+    // `::`、`::1`、`::a.b.c.d` 等前 12 字节全零的 IPv4 兼容 / 未指定 / 回环地址。
+    if (bytes.slice(0, 12).every((byte) => byte === 0)) {
+      return isPrivateIpv4(bytes[12] ?? 0, bytes[13] ?? 0, bytes[14] ?? 0, bytes[15] ?? 0);
+    }
+    // IPv4-mapped IPv6：`::ffff:127.0.0.1` 与 URL 规范化后的 `::ffff:7f00:1`。
+    if (
+      bytes.slice(0, 10).every((byte) => byte === 0) &&
+      bytes[10] === 0xff &&
+      bytes[11] === 0xff
+    ) {
+      return isPrivateIpv4(bytes[12] ?? 0, bytes[13] ?? 0, bytes[14] ?? 0, bytes[15] ?? 0);
+    }
+    const first = bytes[0] ?? 0;
+    const second = bytes[1] ?? 0;
+    if ((first & 0xfe) === 0xfc) return true; // fc00::/7 唯一本地
+    if (first === 0xfe && (second & 0xc0) === 0x80) return true; // fe80::/10 链路本地
+    if (first === 0xfe && (second & 0xc0) === 0xc0) return true; // fec0::/10 站点本地
+    if (first === 0xff) return true; // ff00::/8 多播
+    return false;
   }
   return false;
+}
+
+/**
+ * Webhook 地址白名单：默认只允许公开 `https://` 且不能指向内网 / 回环 / 云元数据。
+ * `allowUnsafe` 仅用于测试显式注入（例如 mock fetch + 本机 http 地址）。
+ */
+export function isSafeWebhookUrl(candidate: string, allowUnsafe = false): boolean {
+  let target: URL;
+  try {
+    target = new URL(candidate.trim());
+  } catch {
+    return false;
+  }
+  if (target.username || target.password) return false;
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+  if (allowUnsafe) return true;
+  if (target.protocol !== 'https:') return false;
+  return !isPrivateHostname(target.hostname);
 }
 
 /**
@@ -827,6 +1065,59 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   const cloudApiBase = normalizeCloudApiBase(options.cloudApiBase ?? DEFAULT_CLOUD_API) ?? DEFAULT_CLOUD_API;
   const authToken = options.authToken ?? crypto.randomBytes(24).toString('hex');
   const fetchImpl = options.fetchImpl ?? fetch;
+  const allowUnsafeWebhook = options.allowUnsafeWebhook === true;
+  const resolveHostImpl = options.resolveHostImpl;
+  // P1：未注入自定义 fetch（生产默认）或显式注入 resolveHostImpl 时，必须做二次 DNS IP 校验；
+  // 仅测试注入 mock fetch 且未提供 resolveHostImpl 时跳过，保持离线单测可运行。
+  const shouldValidateResolvedHost = resolveHostImpl !== undefined || options.fetchImpl === undefined;
+  const lookupHost =
+    resolveHostImpl ??
+    (async (hostname: string): Promise<string[]> => {
+      const entries = await dns.promises.lookup(hostname, { all: true });
+      return entries.map((entry) => entry.address);
+    });
+  const assertSafeResolvedHost = async (
+    candidateUrl: string,
+    skipConfiguredOrigin = false,
+  ): Promise<void> => {
+    if (!shouldValidateResolvedHost) return;
+    let target: URL;
+    try {
+      target = new URL(candidateUrl);
+    } catch {
+      throw new UnsafeResolvedHostError('目标地址不合法，已拒绝访问');
+    }
+    if (skipConfiguredOrigin) {
+      const configured = normalizeCloudApiBase(cloudApiBase);
+      if (configured) {
+        try {
+          if (new URL(configured).origin === target.origin) return;
+        } catch {
+          // 配置不可解析时继续走 DNS 校验。
+        }
+      }
+    }
+    const hostname = target.hostname
+      .replace(/^\[|\]$/g, '')
+      .replace(/\.+$/, '');
+    if (!hostname) throw new UnsafeResolvedHostError('目标主机名为空，已拒绝访问');
+    let addresses: string[];
+    try {
+      addresses = await lookupHost(hostname);
+    } catch {
+      throw new UnsafeResolvedHostError(`无法解析目标主机 ${hostname}，已拒绝访问`);
+    }
+    if (!Array.isArray(addresses) || addresses.length === 0) {
+      throw new UnsafeResolvedHostError(`目标主机 ${hostname} 未解析到任何地址，已拒绝访问`);
+    }
+    for (const address of addresses) {
+      if (typeof address !== 'string' || isPrivateHostname(address)) {
+        throw new UnsafeResolvedHostError(
+          `目标主机 ${hostname} 解析到内网 / 回环 / 云元数据地址，已拒绝访问`,
+        );
+      }
+    }
+  };
   // 客户端更新引擎：检查只读、可离线测试；只有用户点击后才会真正下载 / 替换。
   const updater =
     options.updater ??
@@ -853,14 +1144,16 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     (timer as { unref?: () => void }).unref?.();
   };
   if (updater.autoCheckEnabled) updater.startBackgroundChecks();
-  const schedulerIntervalMs =
+  let schedulerIntervalMs =
     typeof options.alertIntervalMs === 'number' && options.alertIntervalMs > 0
       ? Math.floor(options.alertIntervalMs)
       : 0;
   let schedulerActive = schedulerIntervalMs > 0;
   let schedulerTimer: ReturnType<typeof setInterval> | null = null;
+  let schedulerRunning = false;
   let schedulerLastCheckedAt: string | null = null;
   let schedulerLastError: string | null = null;
+  let restartSchedulerTimer: ((intervalMs: number) => void) | null = null;
 
   const db = openDb(dbPath);
   if (fs.existsSync(CATALOG_PATH)) {
@@ -877,6 +1170,8 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   let claimOrchestrator: ClaimOrchestrator | null = null;
   let claimRunning = false;
   let claimHalted = false;
+  /** P0-3：客户端更新执行期间的上锁标记，与领券入口双向互斥。 */
+  let updateInProgress = false;
   /** P0-1：/api/local/pdd/* 的浏览器操作互斥门（并发冲突直接 409）。 */
   let pddOperationBusy = false;
   /**
@@ -985,6 +1280,9 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   const applyAdapterSessionTransition = (target: QrLoginSession): void => {
     const machine = sessionMachine;
     if (machine.state === target.state) return;
+    // P0-1：claimHalted 是安全验证熔断的硬状态；在用户显式恢复前，
+    // 绝不允许轮询快照把 NEED_VERIFY 静默切换到其它状态。
+    if (claimHalted && machine.state === 'NEED_VERIFY' && target.state !== 'NEED_VERIFY') return;
     try {
       switch (target.state) {
         case 'IDLE':
@@ -1042,18 +1340,13 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   };
 
   /**
-   * 应用适配器快照，并在会话确实恢复到健康态后解除领券熔断。
+   * 应用适配器快照。
    *
-   * 人工在浏览器里完成验证后，适配器会先回到 SCANNING / LOGGED_IN；此时若仍保留
-   * `claimHalted` 与编排器的旧 `stopped` 标记，下一次 `/api/local/pdd/claim/run`
-   * 会立刻空转中止。这里统一复位。
+   * P0-1：`claimHalted` 只能由用户显式恢复（/api/local/pdd/claim/resume 或
+   * /api/local/session/action resolve_verify）清除，轮询快照绝不自动清零。
    */
   const applyAdapterSession = (target: QrLoginSession): void => {
     applyAdapterSessionTransition(target);
-    if (sessionMachine.state !== 'NEED_VERIFY' && claimHalted) {
-      claimHalted = false;
-      claimOrchestrator?.resume();
-    }
   };
 
   const forceNeedVerify = (reason: VerifyReason = 'unknown'): void => {
@@ -1073,7 +1366,22 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     if (snapshot.ok) applyAdapterSession(snapshot.value);
   };
 
-  const readWallet = (): UserCouponWallet | null => readJsonFile<UserCouponWallet | null>(walletPath, null);
+  /**
+   * 读取本机券包并做严格结构校验。
+   *
+   * 结构损坏（例如 items 不是数组）时按损坏备份并安全回退 null，绝不把坏数据
+   * 交给下游 `items.filter` / `for...of` 导致接口 500。
+   */
+  const readWallet = (): UserCouponWallet | null => {
+    const raw = readJsonFile<unknown>(walletPath, null);
+    if (raw === null) return null;
+    const parsed = walletReadSchema.safeParse(raw);
+    if (!parsed.success) {
+      backupCorruptJsonFile(walletPath);
+      return null;
+    }
+    return raw as UserCouponWallet;
+  };
 
   const mergeCouponsIntoWallet = (
     incoming: readonly CouponItem[],
@@ -1131,7 +1439,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   const enrichWishlist = () => {
     sessionMachine.checkExpiry();
     const items = readWishlistItems(wishlistPath);
-    const wallet = readJsonFile<UserCouponWallet | null>(walletPath, null);
+    const wallet = readWallet();
     const summaries = getPriceSummaries(db);
     const halted = sessionMachine.state === 'NEED_VERIFY';
     const sessionState = halted ? 'NEED_VERIFY' : 'LOGGED_IN';
@@ -1180,7 +1488,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       lastSyncedAt: null,
       lastCloudUrl: null,
     });
-    const wallet = readJsonFile<UserCouponWallet | null>(walletPath, null);
+    const wallet = readWallet();
     const wishlist = readWishlistItems(wishlistPath);
     const alertsConfig = readAlertConfig(alertConfigPath);
     const collectionCount = readCollectionEntries(collectionPath).length;
@@ -1252,19 +1560,89 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       existingMeta.lastCloudUrl === sourceBase && existingMeta.snapshotEtag
         ? existingMeta.snapshotEtag
         : null;
-    let response: Response;
-    try {
-      response = await fetchImpl(`${sourceBase}/api/snapshot`, {
-        headers: {
-          accept: 'application/json',
-          ...(ifNoneMatch ? { 'if-none-match': ifNoneMatch } : {}),
+    // 瞬时网络异常（fetch failed / 超时）与临时 502/503/504 最多重试 3 次，
+    // 让刚装好的桌面端不必因为一次 DNS 抖动就停在「同步最新报价失败」。
+    let response: Response | null = null;
+    let parsedSnapshot: PublicSnapshot | null = null;
+    let invalidJson = false;
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < SYNC_RETRY_DELAYS_MS.length; attempt += 1) {
+      await waitMs(SYNC_RETRY_DELAYS_MS[attempt] ?? 0);
+      try {
+        const attemptResponse = await fetchSnapshotWithSafeRedirects(
+          fetchImpl,
+          `${sourceBase}/api/snapshot`,
+          cloudApiBase,
+          {
+            accept: 'application/json',
+            ...(ifNoneMatch ? { 'if-none-match': ifNoneMatch } : {}),
+          },
+          AbortSignal.timeout(45_000),
+          async (url) => {
+            await assertSafeResolvedHost(url, true);
+          },
+        );
+        if (
+          isTransientHttpStatus(attemptResponse.status) &&
+          attempt < SYNC_RETRY_DELAYS_MS.length - 1
+        ) {
+          lastError = new Error(`云端暂时不可用（HTTP ${attemptResponse.status}）`);
+          try {
+            await attemptResponse.body?.cancel();
+          } catch {
+            // 取消响应体失败不影响重试。
+          }
+          continue;
+        }
+        if (attemptResponse.status === 304 || !attemptResponse.ok) {
+          response = attemptResponse;
+          break;
+        }
+        // 在重试循环内读取响应体：若流式下载中途超时或断连（TimeoutError / TypeError），
+        // 可触发瞬时重试并在彻底失败时准确报 SYNC_NETWORK_ERROR，而非误报「不是合法 JSON」。
+        let candidateSnapshot: unknown;
+        if (typeof attemptResponse.text === 'function') {
+          const rawBody = await attemptResponse.text();
+          try {
+            candidateSnapshot = JSON.parse(rawBody);
+          } catch {
+            invalidJson = true;
+            response = attemptResponse;
+            break;
+          }
+        } else {
+          try {
+            candidateSnapshot = await attemptResponse.json();
+          } catch (error) {
+            if (error instanceof SyntaxError) {
+              invalidJson = true;
+              response = attemptResponse;
+              break;
+            }
+            throw error;
+          }
+        }
+        parsedSnapshot = candidateSnapshot as PublicSnapshot;
+        response = attemptResponse;
+        break;
+      } catch (error) {
+        if (error instanceof UnsafeSyncRedirectError || error instanceof UnsafeResolvedHostError) {
+          return c.json({ error: 'UNSAFE_SYNC_TARGET', message: error.message }, 400);
+        }
+        lastError = error;
+        if (attempt === SYNC_RETRY_DELAYS_MS.length - 1 || !isTransientNetworkFailure(error)) {
+          break;
+        }
+      }
+    }
+    if (!response) {
+      return c.json(
+        {
+          error: 'SYNC_NETWORK_ERROR',
+          message: `无法连接云端快照：${describeNetworkFailure(lastError)}。如开启代理或网络波动请稍后重试`,
         },
-        signal: AbortSignal.timeout(30_000),
-      });
-    } catch (error) {
-      const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message : '';
-      const detail = error instanceof Error ? `${error.message}${cause ? ` (${cause})` : ''}` : '网络请求失败';
-      return c.json({ error: 'SYNC_NETWORK_ERROR', message: `无法连接云端快照：${detail}` }, 502);
+        502,
+      );
     }
     if (response.status === 304 && ifNoneMatch) {
       // 云端快照未变化：直接跳过本地 SQLite 重导，只刷新同步时间。
@@ -1276,17 +1654,25 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       return c.json({ ok: true, notModified: true, imported: null, meta, stats: getStats(db) });
     }
     if (!response.ok) {
+      if (isTransientHttpStatus(response.status)) {
+        // 临时网关错误重试后仍失败：给出可操作的中文提示，而不是干巴巴的 HTTP 码。
+        return c.json(
+          {
+            error: 'SYNC_NETWORK_ERROR',
+            message: `云端快照暂时不可用（HTTP ${response.status}），已自动尝试 ${SYNC_RETRY_DELAYS_MS.length} 次。如开启代理或网络波动请稍后重试`,
+          },
+          502,
+        );
+      }
       return c.json(
         { error: 'SYNC_FAILED', message: `云端快照请求失败（HTTP ${response.status}）` },
         502,
       );
     }
-    let snapshot: PublicSnapshot;
-    try {
-      snapshot = (await response.json()) as PublicSnapshot;
-    } catch {
+    if (invalidJson) {
       return c.json({ error: 'INVALID_SNAPSHOT', message: '云端快照不是合法的 JSON' }, 502);
     }
+    const snapshot = parsedSnapshot as PublicSnapshot;
     if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.games)) {
       return c.json({ error: 'INVALID_SNAPSHOT', message: '云端快照格式不兼容' }, 502);
     }
@@ -1311,7 +1697,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   });
 
   app.get('/api/local/wallet', (c) => {
-    const wallet = readJsonFile<UserCouponWallet>(walletPath, buildWallet('本机券包', []));
+    const wallet = readWallet() ?? buildWallet('本机券包', []);
     return c.json(wallet);
   });
 
@@ -1342,7 +1728,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       source: summary?.subsidyVerified ? 'brand_subsidy_activity' : 'ordinary_shop',
       variantKey: preferred?.key ?? null,
     };
-    const wallet = readJsonFile<UserCouponWallet | null>(walletPath, null);
+    const wallet = readWallet();
     // 手动本地券包即使尚未扫码登录（session=IDLE）也允许按本机券包试算；仅 NEED_VERIFY 时阻断。
     const sessionState = sessionMachine.state === 'NEED_VERIFY' ? 'NEED_VERIFY' : 'LOGGED_IN';
     const estimate = estimatePersonalizedPrice({
@@ -1432,7 +1818,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   app.get('/api/local/backup', (c) => {
     const collection = readCollectionEntries(collectionPath);
     const wishlist = readWishlistItems(wishlistPath);
-    const wallet = readJsonFile<UserCouponWallet | null>(walletPath, null);
+    const wallet = readWallet();
     c.header('Content-Disposition', 'attachment; filename="cardradar-backup.json"');
     return c.json({
       version: 1,
@@ -1479,7 +1865,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       writeJsonFileAtomic(wishlistPath, Array.from(wishlistBySlug.values()));
     }
 
-    const existingWallet = readJsonFile<UserCouponWallet | null>(walletPath, null);
+    const existingWallet = readWallet();
     let walletCount = existingWallet?.items.length ?? 0;
     if (data.wallet) {
       const couponsById = new Map<string, CouponItem>();
@@ -1514,7 +1900,24 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     }
     const current = readAlertConfig(alertConfigPath);
     const next = mergeAlertConfig(parsed.data, current);
+    if (next.webhookUrl && !isSafeWebhookUrl(next.webhookUrl, allowUnsafeWebhook)) {
+      return c.json(
+        {
+          error: 'INVALID_WEBHOOK_URL',
+          message: 'Webhook 地址必须为公开 https:// 地址（禁止内网 / 回环 / 云元数据）',
+        },
+        400,
+      );
+    }
     writeJsonFileAtomic(alertConfigPath, next);
+    // P1-6：修改检查间隔后立刻重建定时器，无需重启进程。
+    if (
+      schedulerActive &&
+      parsed.data.checkIntervalMinutes !== undefined &&
+      parsed.data.checkIntervalMinutes !== current.checkIntervalMinutes
+    ) {
+      restartSchedulerTimer?.(parsed.data.checkIntervalMinutes * 60_000);
+    }
     return c.json(next);
   });
 
@@ -1551,33 +1954,49 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     let webhookSent = false;
     let webhookError: string | null = null;
     if (newlyTriggered.length > 0 && config.webhookUrl && dispatchWebhook) {
-      const title = 'CardRadar 心愿单价格提醒';
-      const body = newlyTriggered
-        .map(
-          (hit) =>
-            `${hit.titleZh}：当前 ¥${hit.currentBest ?? '-'}（目标价 ¥${hit.targetPrice}）`,
-        )
-        .join('\n');
-      const data = {
-        hits: newlyTriggered.map((hit) => ({
-          slug: hit.slug,
-          titleZh: hit.titleZh,
-          currentBest: hit.currentBest,
-          targetPrice: hit.targetPrice,
-          hitTarget: true,
-        })),
-      };
-      try {
-        const response = await fetchImpl(config.webhookUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(formatWebhookPayload(config.webhookFormat, title, body, data)),
-          signal: AbortSignal.timeout(8_000),
-        });
-        webhookSent = response.ok;
-        if (!response.ok) webhookError = `Webhook 请求失败（HTTP ${response.status}）`;
-      } catch (error) {
-        webhookError = error instanceof Error ? error.message : 'Webhook 请求失败';
+      if (!isSafeWebhookUrl(config.webhookUrl, allowUnsafeWebhook)) {
+        webhookError = 'Webhook 地址不安全（仅支持公开 https:// 地址），已拒绝发送';
+      } else {
+        const title = 'CardRadar 心愿单价格提醒';
+        const body = newlyTriggered
+          .map(
+            (hit) =>
+              `${hit.titleZh}：当前 ¥${hit.currentBest ?? '-'}（目标价 ¥${hit.targetPrice}）`,
+          )
+          .join('\n');
+        const data = {
+          hits: newlyTriggered.map((hit) => ({
+            slug: hit.slug,
+            titleZh: hit.titleZh,
+            currentBest: hit.currentBest,
+            targetPrice: hit.targetPrice,
+            hitTarget: true,
+          })),
+        };
+        try {
+          await assertSafeResolvedHost(config.webhookUrl);
+          const response = await fetchImpl(config.webhookUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(formatWebhookPayload(config.webhookFormat, title, body, data)),
+            signal: AbortSignal.timeout(8_000),
+            redirect: 'manual',
+          });
+          if (response.status >= 300 && response.status < 400) {
+            try {
+              await response.body?.cancel();
+            } catch {
+              // 忽略取消响应体失败。
+            }
+            webhookSent = false;
+            webhookError = `Webhook 不允许重定向（HTTP ${response.status}），已拒绝发送`;
+          } else {
+            webhookSent = response.ok;
+            if (!response.ok) webhookError = `Webhook 请求失败（HTTP ${response.status}）`;
+          }
+        } catch (error) {
+          webhookError = error instanceof Error ? error.message : 'Webhook 请求失败';
+        }
       }
       // P1-2：投递结果必须落盘，失败时保留可重试状态。
       writeJsonFileAtomic(alertDeliveryPath, {
@@ -1625,21 +2044,34 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
 
   // P1-3：后台轮询调度器（默认关闭；CLI 传入正数间隔时启用）。
   const runScheduledAlertCheck = async () => {
+    if (schedulerRunning) return;
+    schedulerRunning = true;
     schedulerLastCheckedAt = new Date().toISOString();
     try {
       const result = await runAlertCheck({});
       schedulerLastError = result.halted ? null : result.webhookError;
     } catch (error) {
       schedulerLastError = error instanceof Error ? error.message : '价格提醒检查失败';
+    } finally {
+      schedulerRunning = false;
     }
   };
 
-  if (schedulerIntervalMs > 0) {
+  const startSchedulerTimer = (intervalMs: number): void => {
+    if (schedulerTimer) {
+      clearInterval(schedulerTimer);
+      schedulerTimer = null;
+    }
+    schedulerIntervalMs = intervalMs;
+    schedulerActive = intervalMs > 0;
+    if (intervalMs <= 0) return;
     schedulerTimer = setInterval(() => {
       void runScheduledAlertCheck();
-    }, schedulerIntervalMs);
+    }, intervalMs);
     (schedulerTimer as { unref?: () => void }).unref?.();
-  }
+  };
+  restartSchedulerTimer = startSchedulerTimer;
+  if (schedulerIntervalMs > 0) startSchedulerTimer(schedulerIntervalMs);
 
   app.post('/api/local/alerts/test', async (c) => {
     const raw = await c.req.json().catch(() => ({}));
@@ -1654,9 +2086,12 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     const overrideUrl = parsed.data.webhookUrl;
     const targetUrl =
       overrideUrl !== undefined ? (typeof overrideUrl === 'string' ? overrideUrl.trim() : '') : (config.webhookUrl ?? '');
-    if (!/^https?:\/\//i.test(targetUrl)) {
+    if (!isSafeWebhookUrl(targetUrl, allowUnsafeWebhook)) {
       return c.json(
-        { error: 'INVALID_WEBHOOK_URL', message: 'Webhook 地址必须以 http:// 或 https:// 开头' },
+        {
+          error: 'INVALID_WEBHOOK_URL',
+          message: 'Webhook 地址必须为公开 https:// 地址（禁止内网 / 回环 / 云元数据）',
+        },
         400,
       );
     }
@@ -1668,14 +2103,34 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
       { test: true },
     );
     try {
+      await assertSafeResolvedHost(targetUrl);
       const response = await fetchImpl(targetUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(8_000),
+        redirect: 'manual',
       });
+      if (response.status >= 300 && response.status < 400) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // 忽略取消响应体失败。
+        }
+        return c.json(
+          {
+            ok: false,
+            status: response.status,
+            error: `Webhook 不允许重定向（HTTP ${response.status}），已拒绝发送`,
+          },
+          400,
+        );
+      }
       return c.json({ ok: response.ok, status: response.status });
     } catch (error) {
+      if (error instanceof UnsafeResolvedHostError) {
+        return c.json({ ok: false, error: error.message }, 400);
+      }
       return c.json({ ok: false, error: error instanceof Error ? error.message : 'Webhook 请求失败' });
     }
   });
@@ -1693,6 +2148,17 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     error: {
       code: 'PDD_OPERATION_BUSY',
       message: '拼多多扫码 / 领券操作正在进行，请等扫码或领券结束后再更新，避免中断浏览器会话',
+    },
+  });
+
+  /** 客户端更新进行中：除领券外，所有拼多多浏览器操作入口也必须立刻让路。 */
+  const updateInProgressPddPayload = () => ({
+    ok: false as const,
+    code: 'UPDATE_IN_PROGRESS',
+    message: '正在执行客户端更新，请待更新完成后再操作拼多多任务',
+    error: {
+      code: 'UPDATE_IN_PROGRESS',
+      message: '正在执行客户端更新，请待更新完成后再操作拼多多任务',
     },
   });
 
@@ -1748,57 +2214,81 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   app.post('/api/local/update/apply', async (c) => {
     // P0 红线：拼多多扫码 / 领券进行中绝不允许替换客户端文件（会中断浏览器会话）。
     if (pddOperationBusy) return c.json(updateBusyPayload(), 409);
-    const raw = await c.req.json().catch(() => ({}));
-    const parsed = updateApplySchema.safeParse(raw ?? {});
-    if (!parsed.success) {
+    if (updateInProgress) {
       return c.json(
-        updateErrorPayload(
-          { code: 'INVALID_REQUEST', message: '更新参数格式不正确' },
-          { issues: parsed.error.issues },
-        ),
-        400,
+        updateErrorPayload({ code: 'UPDATE_IN_PROGRESS', message: '客户端更新正在进行中，请稍后再试' }),
+        409,
       );
     }
-    const result = await updater.applyUpdate({ confirmedByUser: true, restart: false });
-    if (!result.ok) {
-      const status = result.error?.code === 'UPDATE_NOT_AVAILABLE' ? 409 : 502;
-      return c.json(
-        updateErrorPayload(result.error ?? { code: 'UPDATE_FAILED', message: result.message }, {
-          result,
-          state: updater.getState(),
-        }),
-        status,
-      );
+    // P0-3：在读取请求体与执行更新之前立刻上锁，关闭与领券入口之间的 TOCTOU 窗口。
+    updateInProgress = true;
+    try {
+      const raw = await c.req.json().catch(() => ({}));
+      const parsed = updateApplySchema.safeParse(raw ?? {});
+      if (!parsed.success) {
+        return c.json(
+          updateErrorPayload(
+            { code: 'INVALID_REQUEST', message: '更新参数格式不正确' },
+            { issues: parsed.error.issues },
+          ),
+          400,
+        );
+      }
+      const result = await updater.applyUpdate({ confirmedByUser: true, restart: false });
+      if (!result.ok) {
+        const status = result.error?.code === 'UPDATE_NOT_AVAILABLE' ? 409 : 502;
+        return c.json(
+          updateErrorPayload(result.error ?? { code: 'UPDATE_FAILED', message: result.message }, {
+            result,
+            state: updater.getState(),
+          }),
+          status,
+        );
+      }
+      const restartRequested = parsed.data.restart === true;
+      if (restartRequested) scheduleRequestRestart();
+      return c.json({ ok: true, result, restartRequested, state: updater.getState() });
+    } finally {
+      updateInProgress = false;
     }
-    const restartRequested = parsed.data.restart === true;
-    if (restartRequested) scheduleRequestRestart();
-    return c.json({ ok: true, result, restartRequested, state: updater.getState() });
   });
 
   app.post('/api/local/update/rollback', async (c) => {
     if (pddOperationBusy) return c.json(updateBusyPayload(), 409);
-    const raw = await c.req.json().catch(() => ({}));
-    const parsed = updateApplySchema.safeParse(raw ?? {});
-    if (!parsed.success) {
-      return c.json(updateErrorPayload({ code: 'INVALID_REQUEST', message: '回滚参数格式不正确' }), 400);
-    }
-    const result = await updater.rollback();
-    if (!result.ok) {
-      const status = result.error?.code === 'ROLLBACK_UNAVAILABLE' ? 409 : 502;
+    if (updateInProgress) {
       return c.json(
-        updateErrorPayload(result.error ?? { code: 'ROLLBACK_FAILED', message: result.message }, {
-          result,
-          state: updater.getState(),
-        }),
-        status,
+        updateErrorPayload({ code: 'UPDATE_IN_PROGRESS', message: '客户端更新正在进行中，请稍后再试' }),
+        409,
       );
     }
-    const restartRequested = parsed.data.restart === true;
-    if (restartRequested) scheduleRequestRestart();
-    return c.json({ ok: true, result, restartRequested, state: updater.getState() });
+    updateInProgress = true;
+    try {
+      const raw = await c.req.json().catch(() => ({}));
+      const parsed = updateApplySchema.safeParse(raw ?? {});
+      if (!parsed.success) {
+        return c.json(updateErrorPayload({ code: 'INVALID_REQUEST', message: '回滚参数格式不正确' }), 400);
+      }
+      const result = await updater.rollback();
+      if (!result.ok) {
+        const status = result.error?.code === 'ROLLBACK_UNAVAILABLE' ? 409 : 502;
+        return c.json(
+          updateErrorPayload(result.error ?? { code: 'ROLLBACK_FAILED', message: result.message }, {
+            result,
+            state: updater.getState(),
+          }),
+          status,
+        );
+      }
+      const restartRequested = parsed.data.restart === true;
+      if (restartRequested) scheduleRequestRestart();
+      return c.json({ ok: true, result, restartRequested, state: updater.getState() });
+    } finally {
+      updateInProgress = false;
+    }
   });
 
   app.post('/api/local/pdd/qr/start', async (c) => {
+    if (updateInProgress) return c.json(updateInProgressPddPayload(), 409);
     if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
     try {
       const adapter = ensurePddAdapter();
@@ -1816,6 +2306,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   });
 
   app.get('/api/local/pdd/qr/poll', async (c) => {
+    if (updateInProgress) return c.json(updateInProgressPddPayload(), 409);
     if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
     try {
       const adapter = ensurePddAdapter();
@@ -1844,6 +2335,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   });
 
   app.post('/api/local/pdd/logout', async (c) => {
+    if (updateInProgress) return c.json(updateInProgressPddPayload(), 409);
     if (!beginPddOperation()) return c.json({ ...pddBusyResponse(), session: sessionMachine.snapshot }, 409);
     try {
       const adapter = ensurePddAdapter();
@@ -1864,6 +2356,7 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   });
 
   app.post('/api/local/pdd/wallet/sync', async (c) => {
+    if (updateInProgress) return c.json(updateInProgressPddPayload(), 409);
     if (isClaimHalted()) {
       return c.json({
         ok: false,
@@ -1901,12 +2394,11 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
   });
 
   app.post('/api/local/pdd/claim/run', async (c) => {
-    const raw = await c.req.json().catch(() => ({}));
-    const parsed = claimRunSchema.safeParse(raw ?? {});
-    if (!parsed.success) {
+    // P0-3：更新与领券双向互斥；更新执行期间立刻拒绝领券，消除 TOCTOU。
+    if (updateInProgress) {
       return c.json(
-        { error: 'INVALID_CLAIM_ENTRIES', message: '领券入口参数不正确', issues: parsed.error.issues },
-        400,
+        { error: 'UPDATE_IN_PROGRESS', message: '正在执行客户端更新，请待更新完成后再领券' },
+        409,
       );
     }
     if (claimRunning) {
@@ -1919,14 +2411,6 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         409,
       );
     }
-    if (isClaimHalted()) {
-      return c.json({
-        ok: false,
-        halted: true,
-        error: { code: 'NEED_VERIFY', message: PDD_NEED_VERIFY_MESSAGE },
-      });
-    }
-    const entries = Array.from(new Set(parsed.data.entries ?? [...PDD_CLAIM_ENTRIES]));
     // P0-1：与 qr / wallet 操作共用同一道互斥门，浏览器操作绝不并发。
     if (!beginPddOperation()) {
       return c.json(
@@ -1938,8 +2422,25 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         409,
       );
     }
+    // P0-3：在任何 await 之前同步占住领券 / 拼多多互斥门，关闭慢请求体期间的更新竞态窗口。
     claimRunning = true;
     try {
+      if (isClaimHalted()) {
+        return c.json({
+          ok: false,
+          halted: true,
+          error: { code: 'NEED_VERIFY', message: PDD_NEED_VERIFY_MESSAGE },
+        });
+      }
+      const raw = await c.req.json().catch(() => ({}));
+      const parsed = claimRunSchema.safeParse(raw ?? {});
+      if (!parsed.success) {
+        return c.json(
+          { error: 'INVALID_CLAIM_ENTRIES', message: '领券入口参数不正确', issues: parsed.error.issues },
+          400,
+        );
+      }
+      const entries = Array.from(new Set(parsed.data.entries ?? [...PDD_CLAIM_ENTRIES]));
       const adapter = ensurePddAdapter();
       const orchestrator = ensureClaimOrchestrator(adapter);
       // 会话已经人工恢复、但编排器仍停留在旧的熔断态时，先复位，避免本轮直接空转。
@@ -2146,6 +2647,9 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
           // 适配器释放失败不能阻断本地数据库关闭与文件锁释放。
         }
       }
+      // P1：无论 dispose 正常返回还是抛错，都兜底强杀仍被适配器跟踪的残留浏览器进程，
+      // 防止 browser.close() 失败留下占用 Profile 的孤儿 Chromium。
+      forceKillDesktopBrowsers();
       await lock.release().catch(() => undefined);
       db.close();
     },
