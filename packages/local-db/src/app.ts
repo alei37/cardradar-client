@@ -28,7 +28,7 @@ import {
 export interface LocalReadOnlyAppOptions {
   /** 静态前端目录，默认 <仓库根>/apps/client-web/dist。 */
   webDist?: string;
-  /** 桌面端兼容参数；客户端不托管媒体文件，封面直接读线上公开地址。 */
+  /** 桌面端兼容参数；封面走本机同源 /media/:filename，由 sidecar 的磁盘缓存代理兜住。 */
   dataDir?: string;
 }
 

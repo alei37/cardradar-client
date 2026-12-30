@@ -9,8 +9,12 @@ import type {
 } from '@cardradar/shared';
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? '';
-/** 封面等公开图片放在线上查价站，本地只跑价格库，不缓存图片。 */
-const MEDIA_BASE = import.meta.env.VITE_MEDIA_BASE ?? 'https://cardradar.cc';
+/**
+ * 封面等公开图片默认走本机同源 /media/:filename：桌面端 sidecar 的本地磁盘永久缓存代理
+ * （~/.cardradar/media-cache/），离线可读、零重复带宽；只有显式设置 VITE_MEDIA_BASE
+ * 时才拼到该前缀上，绝对 https:// 地址永远原样返回。
+ */
+const MEDIA_BASE = import.meta.env.VITE_MEDIA_BASE ?? '';
 const CACHE_TTL_MS = 90_000;
 
 interface CacheEntry<T> {
@@ -36,6 +40,13 @@ export function invalidateApiCache(): void {
   responseCache.clear();
 }
 
+/**
+ * 把封面/图标路径转成可访问地址。
+ *
+ * 相对路径（/media/xxx.webp）默认原样返回，走本机同源：桌面端 sidecar 的
+ * /media/:filename 代理会把图片永久缓存到 ~/.cardradar/media-cache/，离线也能看，
+ * 不会每次打开工作台都直连云端重复下封面。绝对 https:// 地址原样返回。
+ */
 export function mediaUrl(asset?: string): string {
   if (!asset) return '';
   if (/^https?:\/\//.test(asset)) return asset;

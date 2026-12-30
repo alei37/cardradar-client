@@ -247,6 +247,12 @@ export interface MobileSnapshotState {
   payload: MobileSnapshotPayload | null;
   etag: string | null;
   lastSyncedAt: string | null;
+  /** 服务端目录指纹（v2 快照才有；旧记录缺省为 null）。 */
+  catalogVersion?: string | null;
+  /** 最近一次成功拉取游戏目录的时间游标，用于 `?since=` 增量目录请求。 */
+  catalogSyncedAt?: string | null;
+  /** 最近一次成功同步价格快照的时间（服务端导出时间）。 */
+  pricesSyncedAt?: string | null;
   /** 快照内游戏数量。 */
   gameCount: number;
   /** 快照内报价条数。 */

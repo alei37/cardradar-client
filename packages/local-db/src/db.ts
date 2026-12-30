@@ -2304,32 +2304,131 @@ export interface SnapshotImportResult {
 
 /** 导出脱敏公共价格快照（不含任何账号/Cookie），供桌面端本地 SQLite 一键同步。 */
 export function exportPublicSnapshot(db: DB): PublicSnapshot {
-  const games = listGames(db);
-  const latest = latestOffers(db);
-  const observations: PriceObservationInput[] = latest.map((row) => ({
-    goodsId: row.goods_id,
-    gameId: row.game_id ?? undefined,
-    title: row.title,
-    shopName: row.shop_name ?? undefined,
-    url: row.url ?? undefined,
-    imageUrl: row.image_url ?? undefined,
-    listPrice: row.list_price,
-    finalPrice: row.final_price,
-    subsidy: Boolean(row.subsidy),
-    verifiedSubsidy: Boolean(row.verified_subsidy),
-    couponText: row.coupon_text ?? undefined,
-    source: row.source === 'activity' ? 'activity' : row.source === 'detail' ? 'detail' : 'search',
-    observedAt: row.observed_at,
-    region: normalizeRegion(row.region) ?? row.region ?? undefined,
-    edition: row.edition ?? undefined,
-    cardType: normalizeCardType(row.card_type, 'ns1'),
-  }));
-  const dailyRows = db
-    .prepare(
-      `SELECT game_id, region_key, edition_key, card_type_key, day, list_price, final_price, updated_at
-       FROM daily_best ORDER BY game_id ASC, day ASC`,
-    )
-    .all() as Array<{
+  // 与增量价格快照共用同一套 observations / dailyBest / fxRates / eshopPrices 构造逻辑。
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    stats: getStats(db),
+    games: listGames(db),
+    ...buildSnapshotPriceParts(db, null),
+  };
+}
+
+/**
+ * 将云端公开快照幂等合并进本地 SQLite（保留本机已有更早/更新的采集记录）。
+ * 目录与价格分别走 importCatalogSnapshot / importPriceSnapshot，行为与旧实现完全一致。
+ */
+export function importPublicSnapshot(db: DB, snapshot: PublicSnapshot): SnapshotImportResult {
+  const catalog = importCatalogSnapshot(db, {
+    games: Array.isArray(snapshot.games) ? snapshot.games : [],
+  });
+  const price = importPriceSnapshot(db, snapshot);
+  return { ...price, games: catalog.games };
+}
+
+// ---------------------------------------------------------------------------
+// 低带宽增量同步：目录指纹 + 价格/目录增量快照
+// ---------------------------------------------------------------------------
+
+/** since 游标允许回溯的最大窗口：30 天，超出即退化为全量，避免客户端拿过期游标永久漏数据。 */
+const SNAPSHOT_SINCE_MAX_AGE_MS = 30 * 86_400_000;
+/** 允许的未来时钟漂移：10 分钟（与观测时间校验口径一致）。 */
+const SNAPSHOT_SINCE_MAX_FUTURE_MS = 10 * 60_000;
+/** 只接受 ISO 8601 日期时间，避免把 `Date.parse` 额外容忍的杂格式当成同步游标。 */
+const SNAPSHOT_SINCE_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/;
+
+/**
+ * 归一化增量同步游标 `?since=`：
+ * 合法 ISO 时间且落在 [now - 30d, now + 10min] 内才采用，否则返回 null（优雅退化为全量）。
+ */
+export function normalizeSinceParam(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (!SNAPSHOT_SINCE_PATTERN.test(value)) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  const now = Date.now();
+  if (ms < now - SNAPSHOT_SINCE_MAX_AGE_MS) return null;
+  if (ms > now + SNAPSHOT_SINCE_MAX_FUTURE_MS) return null;
+  return new Date(ms).toISOString();
+}
+
+/**
+ * 目录指纹：games 表 (id, updated_at) 按 id 升序拼接后的 SHA-256 前 16 位 hex。
+ * 空库也返回确定值，客户端只比较这一个 ~16 字节字符串即可判断目录是否需重拉。
+ */
+export function computeCatalogVersion(db: DB): string {
+  const rows = db.prepare('SELECT id, updated_at FROM games ORDER BY id ASC').all() as Array<{
+    id: string;
+    updated_at: string;
+  }>;
+  const hash = crypto.createHash('sha256');
+  for (const row of rows) hash.update(`${row.id}|${row.updated_at}\n`);
+  return hash.digest('hex').slice(0, 16);
+}
+
+export interface PublicPriceSnapshot {
+  version: 2;
+  exportedAt: string;
+  catalogVersion: string;
+  gameCount: number;
+  incremental: boolean;
+  since: string | null;
+  stats: Stats;
+  observations: PriceObservationInput[];
+  dailyBest: DailyBestSnapshotRow[];
+  fxRates: Record<string, number>;
+  eshopPrices: EshopPriceInput[];
+}
+
+export interface PublicCatalogSnapshot {
+  version: 2;
+  exportedAt: string;
+  catalogVersion: string;
+  incremental: boolean;
+  since: string | null;
+  totalGames: number;
+  games: Game[];
+}
+
+interface SnapshotPriceParts {
+  observations: PriceObservationInput[];
+  dailyBest: DailyBestSnapshotRow[];
+  fxRates: Record<string, number>;
+  eshopPrices: EshopPriceInput[];
+}
+
+/**
+ * 构造价格快照四件套，同样被全量 exportPublicSnapshot 复用。
+ * since 为 null 时给全量（observations 仍只含 48h 内最新报价）；有值时只保留游标之后的增量。
+ */
+function buildSnapshotPriceParts(db: DB, since: string | null): SnapshotPriceParts {
+  const observations: PriceObservationInput[] = latestOffers(db)
+    .filter((row) => since === null || row.observed_at >= since)
+    .map((row) => ({
+      goodsId: row.goods_id,
+      gameId: row.game_id ?? undefined,
+      title: row.title,
+      shopName: row.shop_name ?? undefined,
+      url: row.url ?? undefined,
+      imageUrl: row.image_url ?? undefined,
+      listPrice: row.list_price,
+      finalPrice: row.final_price,
+      subsidy: Boolean(row.subsidy),
+      verifiedSubsidy: Boolean(row.verified_subsidy),
+      couponText: row.coupon_text ?? undefined,
+      source: row.source === 'activity' ? 'activity' : row.source === 'detail' ? 'detail' : 'search',
+      observedAt: row.observed_at,
+      region: normalizeRegion(row.region) ?? row.region ?? undefined,
+      edition: row.edition ?? undefined,
+      cardType: normalizeCardType(row.card_type, 'ns1'),
+    }));
+
+  const dailySql = `SELECT game_id, region_key, edition_key, card_type_key, day, list_price, final_price, updated_at
+       FROM daily_best ${since === null ? '' : 'WHERE updated_at >= ? '}ORDER BY game_id ASC, day ASC`;
+  const dailyRows = (
+    since === null ? db.prepare(dailySql).all() : db.prepare(dailySql).all(since)
+  ) as Array<{
     game_id: string;
     region_key: string;
     edition_key: string;
@@ -2349,10 +2448,16 @@ export function exportPublicSnapshot(db: DB): PublicSnapshot {
     finalPrice: row.final_price,
     updatedAt: row.updated_at,
   }));
+
+  // 汇率表只有约 100 字节，增量同步也整份下发，避免客户端多跑一次请求。
   const fxRates = Object.fromEntries(getFxRateMap(db).entries());
-  const eshopRows = db
-    .prepare('SELECT * FROM eshop_prices ORDER BY game_id ASC, country ASC')
-    .all() as unknown as EshopRow[];
+
+  const eshopSql = `SELECT * FROM eshop_prices ${
+    since === null ? '' : 'WHERE observed_at >= ? '
+  }ORDER BY game_id ASC, country ASC`;
+  const eshopRows = (
+    since === null ? db.prepare(eshopSql).all() : db.prepare(eshopSql).all(since)
+  ) as unknown as EshopRow[];
   const eshopPrices: EshopPriceInput[] = eshopRows.map((row) => ({
     gameId: row.game_id,
     country: row.country,
@@ -2365,25 +2470,72 @@ export function exportPublicSnapshot(db: DB): PublicSnapshot {
     discountEnd: row.discount_end,
     observedAt: row.observed_at,
   }));
+
+  return { observations, dailyBest, fxRates, eshopPrices };
+}
+
+/** 增量价格快照（version 2）：带目录指纹与游标，供桌面端/安卓端/原生后台盯价低带宽同步。 */
+export function exportPriceSnapshot(
+  db: DB,
+  options?: { since?: string | null },
+): PublicPriceSnapshot {
+  const since = normalizeSinceParam(options?.since);
+  const gameCount = (db.prepare('SELECT COUNT(*) AS c FROM games').get() as { c: number }).c;
   return {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
+    catalogVersion: computeCatalogVersion(db),
+    gameCount,
+    incremental: since !== null,
+    since,
     stats: getStats(db),
-    games,
-    observations,
-    dailyBest,
-    fxRates,
-    eshopPrices,
+    ...buildSnapshotPriceParts(db, since),
   };
 }
 
-/** 将云端公开快照幂等合并进本地 SQLite（保留本机已有更早/更新的采集记录）。 */
-export function importPublicSnapshot(db: DB, snapshot: PublicSnapshot): SnapshotImportResult {
-  let gamesSynced = 0;
-  if (Array.isArray(snapshot.games) && snapshot.games.length > 0) {
-    // 桌面端同步时直接在内存事务里批量 upsert：不再写临时 catalog.json 再读回来。
-    gamesSynced = upsertGames(db, snapshot.games, new Date().toISOString());
-  }
+/** 增量目录快照（version 2）：since 缺失时全量，有值时只含新增/变更游戏。 */
+export function exportCatalogSnapshot(
+  db: DB,
+  options?: { since?: string | null },
+): PublicCatalogSnapshot {
+  const since = normalizeSinceParam(options?.since);
+  const games =
+    since === null
+      ? listGames(db)
+      : (
+          db
+            .prepare(
+              'SELECT * FROM games WHERE updated_at >= ? ORDER BY featured DESC, title_zh ASC',
+            )
+            .all(since) as Record<string, unknown>[]
+        ).map(gameFromRow);
+  const totalGames = (db.prepare('SELECT COUNT(*) AS c FROM games').get() as { c: number }).c;
+  return {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    catalogVersion: computeCatalogVersion(db),
+    incremental: since !== null,
+    since,
+    totalGames,
+    games,
+  };
+}
+
+/** 幂等导入目录快照：与旧 importPublicSnapshot 的 games 分支同一实现（内存事务批量 upsert）。 */
+export function importCatalogSnapshot(
+  db: DB,
+  snapshot: Pick<PublicCatalogSnapshot, 'games'>,
+): { games: number } {
+  const games = Array.isArray(snapshot.games) ? snapshot.games : [];
+  if (games.length === 0) return { games: 0 };
+  return { games: upsertGames(db, games, new Date().toISOString()) };
+}
+
+/** 幂等导入价格快照：观测 / 每日历史 / eShop 合并逻辑从旧 importPublicSnapshot 原样抽出。 */
+export function importPriceSnapshot(
+  db: DB,
+  snapshot: Pick<PublicPriceSnapshot, 'observations' | 'dailyBest' | 'eshopPrices' | 'fxRates'>,
+): SnapshotImportResult {
   const ingestRes =
     Array.isArray(snapshot.observations) && snapshot.observations.length > 0
       ? ingestObservations(db, snapshot.observations)
@@ -2435,7 +2587,7 @@ export function importPublicSnapshot(db: DB, snapshot: PublicSnapshot): Snapshot
       : { upserted: 0 };
 
   return {
-    games: gamesSynced,
+    games: 0,
     observationsInserted: ingestRes.inserted,
     dailyBestUpserted,
     eshopUpserted: eshopRes.upserted,

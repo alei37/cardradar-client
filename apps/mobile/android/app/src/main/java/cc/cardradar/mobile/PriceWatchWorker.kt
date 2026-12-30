@@ -21,6 +21,7 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URI
 import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -30,11 +31,15 @@ import java.util.TimeZone
  * 后台心愿单降价检查（WorkManager，零额外网络库）。
  *
  * 数据流：
- * 1. 从 `SharedPreferences` 读心愿单、ETag、云端地址与当日已通知记录；
- * 2. `GET <cloudUrl>/api/snapshot`（带 `If-None-Match`，15 秒超时），304 直接成功返回；
- * 3. 解析 `games` / `observations`，**严格执行 48 小时报价时效上限**，取各游戏最低有效价；
- * 4. 与心愿单 `targetPrice` 比对，按 `slug + YYYY-MM-DD` 去重后发系统高优先级通知；
- * 5. 可选 Webhook（只允许合法 https 公网地址）推送脱敏 JSON，绝不携带 Cookie / Token。
+ * 1. 从 `SharedPreferences` 读心愿单、ETag、云端地址、`gameId -> { slug, titleZh }` 轻索引与当日已通知记录；
+ * 2. `GET <cloudUrl>/api/snapshot/prices`（v2 低带宽价格快照，约 38KB；带 `If-None-Match`，15 秒超时），304 直接成功返回；
+ * 3. 只有目录指纹 `catalogVersion` 变化或本机无索引时才拉一次 `/api/snapshot/catalog` 更新轻索引（约 15KB），
+ *    老服务端没有 v2 接口（404）时无缝回退旧 `/api/snapshot` 全量快照；
+ * 4. 解析 `observations`（`gameId -> slug` 来自本机轻索引），**严格执行 48 小时报价时效上限**，取各游戏最低有效价；
+ * 5. 与心愿单 `targetPrice` 比对，按 `slug + YYYY-MM-DD` 去重后发系统高优先级通知；
+ * 6. 可选 Webhook（只允许合法 https 公网地址）推送脱敏 JSON，绝不携带 Cookie / Token。
+ *
+ * 安全契约保持不变：最多 3 跳重定向、每一跳都重新过 https 公网校验（防 SSRF）、`manual = true` 绕开开关。
  */
 class PriceWatchWorker(appContext: Context, params: WorkerParameters) : Worker(appContext, params) {
 
@@ -64,6 +69,10 @@ class PriceWatchWorker(appContext: Context, params: WorkerParameters) : Worker(a
         const val KEY_CLOUD_URL = "cloudUrl"
         const val KEY_WISHLIST = "wishlist"
         const val KEY_ETAG = "snapshotEtag"
+        /** 本机缓存的服务端目录指纹（与轻索引一起写，便于排查与快速比对）。 */
+        const val KEY_CATALOG_VERSION = "catalogVersion"
+        /** `gameId -> { slug, titleZh }` 轻索引 + 指纹 + 游标的 JSON 字符串（约 15KB）。 */
+        const val KEY_CATALOG_INDEX = "catalogIndex"
         const val KEY_LAST_RUN_AT = "lastRunAt"
         const val KEY_LAST_HITS = "lastHits"
         const val KEY_LAST_MESSAGE = "lastMessage"
@@ -88,6 +97,8 @@ class PriceWatchWorker(appContext: Context, params: WorkerParameters) : Worker(a
 
         private const val HTTP_TIMEOUT_MS = 15_000
         private const val SNAPSHOT_PATH = "/api/snapshot"
+        private const val PRICE_SNAPSHOT_PATH = "/api/snapshot/prices"
+        private const val CATALOG_SNAPSHOT_PATH = "/api/snapshot/catalog"
         private const val MAX_REDIRECTS = 3
 
         private val SUPPORTED_WEBHOOK_FORMATS = setOf("generic", "bark", "feishu", "dingtalk")
@@ -103,6 +114,170 @@ class PriceWatchWorker(appContext: Context, params: WorkerParameters) : Worker(a
         fun snapshotEndpoint(cloudUrl: String): String {
             val trimmed = cloudUrl.trim().trimEnd('/')
             return if (trimmed.endsWith(SNAPSHOT_PATH)) trimmed else "$trimmed$SNAPSHOT_PATH"
+        }
+
+        /** 云端根地址：兼容用户直接填 `<url>/api/snapshot` 的旧配置。 */
+        private fun cloudRoot(cloudUrl: String): String {
+            val trimmed = cloudUrl.trim().trimEnd('/')
+            return if (trimmed.endsWith(SNAPSHOT_PATH)) trimmed.dropLast(SNAPSHOT_PATH.length) else trimmed
+        }
+
+        /** v2 低带宽价格快照：后台盯价主用接口（约 38KB）。 */
+        fun priceSnapshotEndpoint(cloudUrl: String): String = "${cloudRoot(cloudUrl)}$PRICE_SNAPSHOT_PATH"
+
+        /** v2 游戏目录：只在 catalogVersion 变化或本机无索引时拉一次；有游标时走增量。 */
+        fun catalogSnapshotEndpoint(cloudUrl: String, since: String?): String {
+            val base = "${cloudRoot(cloudUrl)}$CATALOG_SNAPSHOT_PATH"
+            return if (since.isNullOrEmpty()) base else "$base?since=${URLEncoder.encode(since.orEmpty(), "UTF-8")}"
+        }
+
+        /** 一次 JSON GET 的结果；`error` 非空表示请求本身失败（网络 / 重定向 / 读流）。 */
+        private class JsonFetch(
+            val status: Int,
+            val body: String?,
+            val etag: String?,
+            val error: String?,
+        )
+
+        /**
+         * 执行一次带安全重定向的 JSON GET。
+         *
+         * 最多 [MAX_REDIRECTS] 跳；相对 Location 先按当前地址解析，每一跳都重新过
+         * [isSafeWebhookUrl]（https + 公网地址）校验，杜绝 SSRF。
+         */
+        private fun fetchJson(endpoint: String, etag: String?): JsonFetch {
+            var current = endpoint
+            var redirects = 0
+            while (true) {
+                val connection = try {
+                    (URL(current).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = HTTP_TIMEOUT_MS
+                        readTimeout = HTTP_TIMEOUT_MS
+                        instanceFollowRedirects = false
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("User-Agent", "CardRadar-Android/1.0")
+                        if (!etag.isNullOrEmpty()) setRequestProperty("If-None-Match", etag)
+                    }
+                } catch (error: Exception) {
+                    return JsonFetch(0, null, null, "云端请求失败：${error.message ?: error.javaClass.simpleName}")
+                }
+                val responseCode = try {
+                    connection.responseCode
+                } catch (error: Exception) {
+                    connection.disconnect()
+                    return JsonFetch(0, null, null, "云端请求失败：${error.message ?: error.javaClass.simpleName}")
+                }
+                if (responseCode !in REDIRECT_STATUSES) {
+                    return try {
+                        if (responseCode == HttpURLConnection.HTTP_OK) {
+                            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                            JsonFetch(responseCode, body, connection.getHeaderField("ETag"), null)
+                        } else {
+                            JsonFetch(responseCode, null, connection.getHeaderField("ETag"), null)
+                        }
+                    } catch (error: Exception) {
+                        JsonFetch(0, null, null, "云端请求失败：${error.message ?: error.javaClass.simpleName}")
+                    } finally {
+                        connection.disconnect()
+                    }
+                }
+                val location = connection.getHeaderField("Location")?.trim().orEmpty()
+                connection.disconnect()
+                if (redirects >= MAX_REDIRECTS) {
+                    return JsonFetch(0, null, null, "云端重定向次数过多（最多 $MAX_REDIRECTS 跳），本次跳过")
+                }
+                if (location.isEmpty()) {
+                    return JsonFetch(0, null, null, "云端返回 HTTP $responseCode 但缺少重定向地址，本次跳过")
+                }
+                // 相对 Location 先按当前地址解析，随后每一跳都必须重新过 https 公网安全校验（防 SSRF）。
+                val nextUrl = try {
+                    URI(current).resolve(location).toString()
+                } catch (error: Exception) {
+                    location
+                }
+                if (!isSafeWebhookUrl(nextUrl)) {
+                    return JsonFetch(0, null, null, "云端重定向地址不是合法的 https 公网地址，已拒绝")
+                }
+                current = nextUrl
+                redirects += 1
+            }
+        }
+
+        /** 轻索引里的一条游戏引用：只存 `slug` 与中文标题，整份索引约 15KB。 */
+        private data class GameRef(val slug: String, val titleZh: String)
+
+        /** `gameId -> { slug, titleZh }` 轻索引 + 目录指纹与增量游标。 */
+        private data class CatalogIndex(
+            val version: String,
+            val syncedAt: String,
+            val games: Map<String, GameRef>,
+        )
+
+        /** 读本机轻索引；结构损坏时返回 null（下次会重新拉一次目录）。 */
+        private fun readCatalogIndex(preferences: SharedPreferences): CatalogIndex? {
+            val raw = preferences.getString(KEY_CATALOG_INDEX, null) ?: return null
+            return try {
+                val payload = JSONObject(raw)
+                val gamesObject = payload.optJSONObject("games") ?: JSONObject()
+                val games = HashMap<String, GameRef>()
+                val ids = gamesObject.keys()
+                while (ids.hasNext()) {
+                    val id = ids.next()
+                    val entry = gamesObject.optJSONObject(id) ?: continue
+                    val slug = entry.optString("slug").trim()
+                    if (slug.isEmpty()) continue
+                    games[id] = GameRef(slug, entry.optString("titleZh"))
+                }
+                CatalogIndex(
+                    version = payload.optString("catalogVersion"),
+                    syncedAt = payload.optString("catalogSyncedAt"),
+                    games = games,
+                )
+            } catch (error: Exception) {
+                null
+            }
+        }
+
+        /** 持久化轻索引（同时写一份可读的 catalogVersion 便于排查）。 */
+        private fun writeCatalogIndex(preferences: SharedPreferences, index: CatalogIndex) {
+            val gamesObject = JSONObject()
+            for ((id, ref) in index.games) {
+                gamesObject.put(id, JSONObject().put("slug", ref.slug).put("titleZh", ref.titleZh))
+            }
+            val payload = JSONObject()
+                .put("catalogVersion", index.version)
+                .put("catalogSyncedAt", index.syncedAt)
+                .put("games", gamesObject)
+            preferences.edit()
+                .putString(KEY_CATALOG_INDEX, payload.toString())
+                .putString(KEY_CATALOG_VERSION, index.version)
+                .apply()
+        }
+
+        /** 从目录数组构建 / 增量合并 `gameId -> { slug, titleZh }` 映射（按 id 幂等）。 */
+        private fun mergeCatalogGames(target: MutableMap<String, GameRef>, games: JSONArray) {
+            for (index in 0 until games.length()) {
+                val game = games.optJSONObject(index) ?: continue
+                val id = game.optString("id").trim()
+                if (id.isEmpty()) continue
+                val slug = game.optString("slug").trim()
+                if (slug.isEmpty()) continue
+                val title = game.optString("titleZh").ifEmpty { game.optString("titleOriginal") }
+                target[id] = GameRef(slug, title)
+            }
+        }
+
+        private fun buildCatalogIndex(games: JSONArray, version: String, syncedAt: String): CatalogIndex {
+            val map = HashMap<String, GameRef>()
+            mergeCatalogGames(map, games)
+            return CatalogIndex(version, syncedAt, map)
+        }
+
+        private fun mergeCatalogIndex(index: CatalogIndex, games: JSONArray): Map<String, GameRef> {
+            val map = HashMap(index.games)
+            mergeCatalogGames(map, games)
+            return map
         }
 
         /** 创建高优先级通知渠道（Android 8+），重复调用无副作用。 */
@@ -258,83 +433,101 @@ class PriceWatchWorker(appContext: Context, params: WorkerParameters) : Worker(a
                 return finish(preferences, Outcome(0, 0, "心愿单为空，本次未检查"))
             }
 
-            var endpoint = snapshotEndpoint(cloudUrl)
             val etag = preferences.getString(KEY_ETAG, null)
-            var redirects = 0
-            var activeConnection: HttpURLConnection? = null
-            while (true) {
-                val candidate = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = HTTP_TIMEOUT_MS
-                    readTimeout = HTTP_TIMEOUT_MS
-                    instanceFollowRedirects = false
-                    setRequestProperty("Accept", "application/json")
-                    setRequestProperty("User-Agent", "CardRadar-Android/1.0")
-                    if (!etag.isNullOrEmpty()) setRequestProperty("If-None-Match", etag)
-                }
-                val responseCode = try {
-                    candidate.responseCode
-                } catch (error: Exception) {
-                    candidate.disconnect()
-                    return finish(preferences, Outcome(0, 0, "云端请求失败：${error.message ?: error.javaClass.simpleName}"))
-                }
-                if (responseCode !in REDIRECT_STATUSES) {
-                    activeConnection = candidate
-                    break
-                }
-                val location = candidate.getHeaderField("Location")?.trim().orEmpty()
-                candidate.disconnect()
-                if (redirects >= MAX_REDIRECTS) {
-                    return finish(preferences, Outcome(0, 0, "云端重定向次数过多（最多 $MAX_REDIRECTS 跳），本次跳过"))
-                }
-                if (location.isEmpty()) {
-                    return finish(preferences, Outcome(0, 0, "云端返回 HTTP $responseCode 但缺少重定向地址，本次跳过"))
-                }
-                // 相对 Location 先按当前地址解析，随后每一跳都必须重新过 https 公网安全校验（防 SSRF）。
-                val nextUrl = try {
-                    URI(endpoint).resolve(location).toString()
-                } catch (error: Exception) {
-                    location
-                }
-                if (!isSafeWebhookUrl(nextUrl)) {
-                    return finish(preferences, Outcome(0, 0, "云端重定向地址不是合法的 https 公网地址，已拒绝"))
-                }
-                endpoint = nextUrl
-                redirects += 1
-            }
-            val connection = activeConnection
-                ?: return finish(preferences, Outcome(0, 0, "云端未返回有效响应，本次跳过"))
 
-            try {
-                val status = connection.responseCode
-                if (status == HttpURLConnection.HTTP_NOT_MODIFIED) {
+            // 第一步：轻量价格快照（v2，约 38KB）；老服务端没有该接口（404）时回退旧全量快照。
+            var fetch = fetchJson(priceSnapshotEndpoint(cloudUrl), etag)
+            val fetchError = fetch.error
+            if (fetchError != null) {
+                return finish(preferences, Outcome(0, 0, fetchError))
+            }
+            if (fetch.status == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                return finish(preferences, Outcome(wishlist.size, 0, "价格快照未变化（304），无需比价"))
+            }
+            if (fetch.status == HttpURLConnection.HTTP_NOT_FOUND) {
+                fetch = fetchJson(snapshotEndpoint(cloudUrl), etag)
+                val fallbackError = fetch.error
+                if (fallbackError != null) {
+                    return finish(preferences, Outcome(0, 0, fallbackError))
+                }
+                if (fetch.status == HttpURLConnection.HTTP_NOT_MODIFIED) {
                     return finish(preferences, Outcome(wishlist.size, 0, "快照未变化（304），无需比价"))
                 }
-                if (status != HttpURLConnection.HTTP_OK) {
-                    return finish(preferences, Outcome(0, 0, "云端返回 HTTP $status，本次跳过"))
-                }
-                val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val responseEtag = connection.getHeaderField("ETag")
+            }
+            val responseEtag = fetch.etag
+            val body = fetch.body
+            if (fetch.status != HttpURLConnection.HTTP_OK || body == null) {
+                return finish(preferences, Outcome(0, 0, "云端返回 HTTP ${fetch.status}，本次跳过"))
+            }
 
-                val snapshot = try {
-                    JSONObject(body)
-                } catch (error: Exception) {
-                    return finish(preferences, Outcome(0, 0, "云端快照不是合法 JSON，本次跳过"))
-                }
+            val snapshot = try {
+                JSONObject(body)
+            } catch (error: Exception) {
+                return finish(preferences, Outcome(0, 0, "云端快照不是合法 JSON，本次跳过"))
+            }
 
-                val games = snapshot.optJSONArray("games") ?: JSONArray()
-                val observations = snapshot.optJSONArray("observations") ?: JSONArray()
+            val observations = snapshot.optJSONArray("observations") ?: JSONArray()
+            val bodyGames = snapshot.optJSONArray("games")
+            val bodyCatalogVersion = snapshot.optString("catalogVersion").trim()
 
-                val gameIdBySlug = HashMap<String, String>()
-                val titleBySlug = HashMap<String, String>()
-                for (index in 0 until games.length()) {
-                    val game = games.optJSONObject(index) ?: continue
-                    val slug = game.optString("slug").trim()
-                    if (slug.isEmpty()) continue
-                    gameIdBySlug[slug] = game.optString("id")
-                    val title = game.optString("titleZh").ifEmpty { game.optString("titleOriginal") }
-                    titleBySlug[slug] = title
+            // 第二步：维护 gameId -> { slug, titleZh } 轻索引；指纹一致且索引齐备时零目录流量。
+            var index = readCatalogIndex(preferences)
+            if (bodyGames != null && bodyGames.length() > 0) {
+                // 旧全量快照自带 games：直接重建轻索引，不再多发一次目录请求。
+                index = buildCatalogIndex(
+                    bodyGames,
+                    bodyCatalogVersion,
+                    snapshot.optString("exportedAt").ifEmpty { isoNow() },
+                )
+                writeCatalogIndex(preferences, index)
+            } else if (index == null || index.games.isEmpty() ||
+                (bodyCatalogVersion.isNotEmpty() && bodyCatalogVersion != index.version)
+            ) {
+                val cached = index
+                val since = if (cached != null && cached.games.isNotEmpty() && cached.syncedAt.isNotEmpty()) {
+                    cached.syncedAt
+                } else {
+                    null
                 }
+                val catalogFetch = fetchJson(catalogSnapshotEndpoint(cloudUrl, since), null)
+                if (catalogFetch.status == HttpURLConnection.HTTP_OK && catalogFetch.body != null) {
+                    val catalog = try {
+                        JSONObject(catalogFetch.body!!)
+                    } catch (error: Exception) {
+                        null
+                    }
+                    if (catalog != null) {
+                        val catalogGames = catalog.optJSONArray("games") ?: JSONArray()
+                        val nextVersion = catalog.optString("catalogVersion").ifEmpty { bodyCatalogVersion }
+                        val nextSyncedAt = catalog.optString("exportedAt").ifEmpty { isoNow() }
+                        val merged = if (since != null && cached != null) {
+                            mergeCatalogIndex(cached, catalogGames)
+                        } else {
+                            val fresh = HashMap<String, GameRef>()
+                            mergeCatalogGames(fresh, catalogGames)
+                            fresh
+                        }
+                        index = CatalogIndex(nextVersion, nextSyncedAt, merged)
+                        writeCatalogIndex(preferences, index)
+                    }
+                } else if (index == null || index.games.isEmpty()) {
+                    return finish(preferences, Outcome(0, 0, "云端游戏目录拉取失败（HTTP ${catalogFetch.status}），本次跳过"))
+                }
+                // 本机已有索引时目录刷新失败不致命：继续用旧索引比价，不浪费已下载的价格数据。
+            }
+
+            val catalogIndex = index
+                ?: return finish(preferences, Outcome(0, 0, "云端游戏目录为空，本次跳过"))
+            if (catalogIndex.games.isEmpty()) {
+                return finish(preferences, Outcome(0, 0, "云端游戏目录为空，本次跳过"))
+            }
+
+            val gameIdBySlug = HashMap<String, String>()
+            val titleBySlug = HashMap<String, String>()
+            for ((gameId, ref) in catalogIndex.games) {
+                gameIdBySlug[ref.slug] = gameId
+                if (ref.titleZh.isNotEmpty()) titleBySlug[ref.slug] = ref.titleZh
+            }
 
                 // 48 小时时效过滤后，按游戏取最低有效价。
                 val now = System.currentTimeMillis()
@@ -417,9 +610,6 @@ class PriceWatchWorker(appContext: Context, params: WorkerParameters) : Worker(a
                 }
                 edit.putString(KEY_LAST_MESSAGE, message).apply()
                 return Outcome(checked, hits.size, message)
-            } finally {
-                connection.disconnect()
-            }
         }
 
         private fun finish(preferences: SharedPreferences, outcome: Outcome): Outcome {

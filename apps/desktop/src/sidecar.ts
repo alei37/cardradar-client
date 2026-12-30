@@ -15,7 +15,7 @@ import dns from 'node:dns';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import {
   ClaimOrchestrator,
@@ -42,12 +42,16 @@ import {
   getPriceSummaries,
   getStats,
   getVariants,
+  importCatalogSnapshot,
+  importPriceSnapshot,
   importPublicSnapshot,
   openDb,
   ROOT,
   seedCommunityPrices,
   seedFromCatalog,
   type DB,
+  type PublicCatalogSnapshot,
+  type PublicPriceSnapshot,
   type PublicSnapshot,
 } from '@cardradar/local-db';
 import { pickDefaultVariant, round2, type CardType } from '@cardradar/shared';
@@ -143,6 +147,15 @@ export interface DesktopSyncMeta {
   snapshotExportedAt?: string;
   /** 上一次云端快照的 ETag，用于下次同步发 `If-None-Match` 走 304 短路。 */
   snapshotEtag?: string;
+  /**
+   * 低带宽 v2 协议（`/api/snapshot/prices` + `/api/snapshot/catalog`）的同步游标。
+   * 全部字段可选：旧版 `sync-meta.json` 不含它们时仍然完全兼容。
+   */
+  catalogVersion?: string;
+  catalogSyncedAt?: string;
+  catalogEtag?: string;
+  pricesSyncedAt?: string;
+  pricesEtag?: string;
 }
 
 export interface DesktopSidecarOptions {
@@ -481,6 +494,154 @@ async function fetchSnapshotWithSafeRedirects(
   }
 }
 
+/**
+ * 低带宽 v2 同步的 JSON 拉取结果。
+ *
+ * 复用与旧 `/api/snapshot` 完全一致的 SSRF / 重定向 / 瞬时重试语义：
+ * - `unsafe`：重定向到内网或 DNS 解析到私有地址，调用方直接 400；
+ * - `network`：网络异常或临时 502/503/504 重试耗尽，调用方报 SYNC_NETWORK_ERROR；
+ * - `ok`：拿到响应（含 304 / 404 / 其它非 2xx），响应体在重试循环内流式读取并解析。
+ */
+type SyncJsonOutcome =
+  | { ok: true; response: Response; json: unknown; invalidJson: boolean }
+  | { ok: false; kind: 'unsafe'; message: string }
+  | { ok: false; kind: 'network'; error: unknown };
+
+/**
+ * 带安全重定向校验与瞬时重试的 JSON 拉取（增量价格 / 目录接口共用）。
+ *
+ * 每次尝试都重新创建 `AbortSignal.timeout(timeoutMs)`，保持「单次尝试 45s 超时」的旧行为；
+ * 响应体在重试循环内读取，流式下载中途超时同样会触发重试而不是误报非法 JSON。
+ */
+async function fetchSyncJson(
+  fetchImpl: typeof fetch,
+  cloudApiBase: string,
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  validateHop: (url: string) => Promise<void>,
+): Promise<SyncJsonOutcome> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < SYNC_RETRY_DELAYS_MS.length; attempt += 1) {
+    await waitMs(SYNC_RETRY_DELAYS_MS[attempt] ?? 0);
+    try {
+      const response = await fetchSnapshotWithSafeRedirects(
+        fetchImpl,
+        url,
+        cloudApiBase,
+        headers,
+        AbortSignal.timeout(timeoutMs),
+        validateHop,
+      );
+      if (isTransientHttpStatus(response.status) && attempt < SYNC_RETRY_DELAYS_MS.length - 1) {
+        lastError = new Error(`云端暂时不可用（HTTP ${response.status}）`);
+        try {
+          await response.body?.cancel();
+        } catch {
+          // 取消响应体失败不影响重试。
+        }
+        continue;
+      }
+      if (response.status === 304 || !response.ok) {
+        return { ok: true, response, json: undefined, invalidJson: false };
+      }
+      if (typeof response.text === 'function') {
+        const rawBody = await response.text();
+        try {
+          return { ok: true, response, json: JSON.parse(rawBody), invalidJson: false };
+        } catch {
+          return { ok: true, response, json: undefined, invalidJson: true };
+        }
+      }
+      try {
+        return { ok: true, response, json: await response.json(), invalidJson: false };
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          return { ok: true, response, json: undefined, invalidJson: true };
+        }
+        throw error;
+      }
+    } catch (error) {
+      if (error instanceof UnsafeSyncRedirectError || error instanceof UnsafeResolvedHostError) {
+        return { ok: false, kind: 'unsafe', message: error.message };
+      }
+      lastError = error;
+      if (attempt === SYNC_RETRY_DELAYS_MS.length - 1 || !isTransientNetworkFailure(error)) {
+        break;
+      }
+    }
+  }
+  return { ok: false, kind: 'network', error: lastError };
+}
+
+/**
+ * `GET /media/:filename` 的本机永久磁盘缓存规则。
+ *
+ * 文件名白名单是防路径遍历的第一道闸：只允许 `[A-Za-z0-9._-]` 与常见图片后缀，
+ * 且显式拒绝 `..`，任何目录分隔符 / 百分号编码产物都无法通过。
+ */
+const MEDIA_FILENAME_RE = /^[A-Za-z0-9._-]{1,180}\.(webp|png|jpe?g|svg|avif)$/i;
+const MEDIA_IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+const MEDIA_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const MEDIA_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  webp: 'image/webp',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  svg: 'image/svg+xml',
+  avif: 'image/avif',
+};
+
+function isValidMediaFilename(filename: string): boolean {
+  if (!filename || filename.includes('..')) return false;
+  if (!MEDIA_FILENAME_RE.test(filename)) return false;
+  return path.basename(filename) === filename;
+}
+
+function mediaContentType(filename: string): string {
+  const ext = path.extname(filename).slice(1).toLowerCase();
+  return MEDIA_CONTENT_TYPES[ext] ?? 'application/octet-stream';
+}
+
+class MediaTooLargeError extends Error {
+  constructor() {
+    super(`封面超过 ${MEDIA_CACHE_MAX_BYTES} 字节上限`);
+    this.name = 'MediaTooLargeError';
+  }
+}
+
+/** 流式读取响应体并强制 8MB 上限，避免恶意上游用超大图片撑爆本机内存 / 磁盘。 */
+async function readResponseBytesWithLimit(
+  response: Response,
+  limit: number,
+): Promise<Uint8Array> {
+  const body = response.body;
+  if (!body) {
+    const fallback = Buffer.from(await response.arrayBuffer());
+    if (fallback.byteLength > limit) throw new MediaTooLargeError();
+    return fallback;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > limit) {
+      try {
+        await reader.cancel();
+      } catch {
+        // 超过上限时取消读取失败不影响「拒绝缓存」的结论。
+      }
+      throw new MediaTooLargeError();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+}
+
 const sessionActionSchema = z.object({
   action: z.enum(['start_qr', 'mark_scanned', 'mark_logged_in', 'mark_need_verify', 'resolve_verify', 'logout']),
   accountLabel: z.string().max(40).optional(),
@@ -719,7 +880,16 @@ function localDayKey(date: Date): string {
 /** 写入同步元数据（sidecar 与 CLI 共用的唯一落盘入口）。 */
 export function writeSyncMeta(
   filePath: string,
-  input: { lastCloudUrl: string; snapshotExportedAt?: string; snapshotEtag?: string | null },
+  input: {
+    lastCloudUrl: string;
+    snapshotExportedAt?: string;
+    snapshotEtag?: string | null;
+    catalogVersion?: string;
+    catalogSyncedAt?: string;
+    catalogEtag?: string | null;
+    pricesSyncedAt?: string;
+    pricesEtag?: string | null;
+  },
 ): DesktopSyncMeta {
   const meta: DesktopSyncMeta = {
     lastSyncedAt: new Date().toISOString(),
@@ -727,6 +897,21 @@ export function writeSyncMeta(
     ...(input.snapshotExportedAt ? { snapshotExportedAt: input.snapshotExportedAt } : {}),
     ...(typeof input.snapshotEtag === 'string' && input.snapshotEtag
       ? { snapshotEtag: input.snapshotEtag }
+      : {}),
+    ...(typeof input.catalogVersion === 'string' && input.catalogVersion
+      ? { catalogVersion: input.catalogVersion }
+      : {}),
+    ...(typeof input.catalogSyncedAt === 'string' && input.catalogSyncedAt
+      ? { catalogSyncedAt: input.catalogSyncedAt }
+      : {}),
+    ...(typeof input.catalogEtag === 'string' && input.catalogEtag
+      ? { catalogEtag: input.catalogEtag }
+      : {}),
+    ...(typeof input.pricesSyncedAt === 'string' && input.pricesSyncedAt
+      ? { pricesSyncedAt: input.pricesSyncedAt }
+      : {}),
+    ...(typeof input.pricesEtag === 'string' && input.pricesEtag
+      ? { pricesEtag: input.pricesEtag }
       : {}),
   };
   writeJsonFileAtomic(filePath, meta);
@@ -739,13 +924,37 @@ export function readSyncMeta(filePath: string): DesktopSyncMeta {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { lastSyncedAt: null, lastCloudUrl: null };
   }
-  const record = raw as { lastSyncedAt?: unknown; lastCloudUrl?: unknown; snapshotEtag?: unknown; snapshotExportedAt?: unknown };
+  const record = raw as {
+    lastSyncedAt?: unknown;
+    lastCloudUrl?: unknown;
+    snapshotEtag?: unknown;
+    snapshotExportedAt?: unknown;
+    catalogVersion?: unknown;
+    catalogSyncedAt?: unknown;
+    catalogEtag?: unknown;
+    pricesSyncedAt?: unknown;
+    pricesEtag?: unknown;
+  };
   return {
     lastSyncedAt: typeof record.lastSyncedAt === 'string' ? record.lastSyncedAt : null,
     lastCloudUrl: typeof record.lastCloudUrl === 'string' ? record.lastCloudUrl : null,
     ...(typeof record.snapshotExportedAt === 'string' ? { snapshotExportedAt: record.snapshotExportedAt } : {}),
     ...(typeof record.snapshotEtag === 'string' ? { snapshotEtag: record.snapshotEtag } : {}),
+    ...(typeof record.catalogVersion === 'string' ? { catalogVersion: record.catalogVersion } : {}),
+    ...(typeof record.catalogSyncedAt === 'string' ? { catalogSyncedAt: record.catalogSyncedAt } : {}),
+    ...(typeof record.catalogEtag === 'string' ? { catalogEtag: record.catalogEtag } : {}),
+    ...(typeof record.pricesSyncedAt === 'string' ? { pricesSyncedAt: record.pricesSyncedAt } : {}),
+    ...(typeof record.pricesEtag === 'string' ? { pricesEtag: record.pricesEtag } : {}),
   };
+}
+
+/** `since` 游标是否仍落在允许的增量窗口内（7 天）；非法 / 未来时间一律判否。 */
+function isWithinSyncWindow(iso: string | null | undefined, days: number): boolean {
+  if (typeof iso !== 'string' || !iso) return false;
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return false;
+  const age = Date.now() - at;
+  return age >= 0 && age <= days * 24 * 60 * 60 * 1000;
 }
 
 function readWishlistItems(filePath: string): WishlistItem[] {
@@ -1161,6 +1370,307 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     seedCommunityPrices(db, path.join(DATA_DIR, 'community-price-history.json'));
   }
 
+  /**
+   * 低带宽 v2 增量同步：先拉 `/api/snapshot/prices`，再按目录指纹决定是否拉目录。
+   *
+   * 返回 `null` 表示云端是旧服务端（`/api/snapshot/prices` 返回 404），
+   * 调用方随即无缝回退到旧 `/api/snapshot` 全量同步，行为与升级前 100% 一致。
+   */
+  const performIncrementalSync = async (
+    c: Context,
+    sourceBase: string,
+    existingMeta: DesktopSyncMeta,
+  ): Promise<Response | null> => {
+    const sameSource = existingMeta.lastCloudUrl === sourceBase;
+    // 7 天内的价格游标才可用于增量：超过窗口直接拉全量，避免补不齐历史。
+    const pricesSince =
+      sameSource &&
+      getStats(db).games > 0 &&
+      isWithinSyncWindow(existingMeta.pricesSyncedAt, 7)
+        ? (existingMeta.pricesSyncedAt as string)
+        : null;
+    const pricesHeaders: Record<string, string> = { accept: 'application/json' };
+    // 仅无 since 的全量请求才带 ETag：增量响应每次现算，304 短路由全量端点承担。
+    if (!pricesSince && sameSource && existingMeta.pricesEtag) {
+      pricesHeaders['if-none-match'] = existingMeta.pricesEtag;
+    }
+    const pricesUrl = `${sourceBase}/api/snapshot/prices${
+      pricesSince ? `?since=${encodeURIComponent(pricesSince)}` : ''
+    }`;
+    const pricesOutcome = await fetchSyncJson(
+      fetchImpl,
+      cloudApiBase,
+      pricesUrl,
+      pricesHeaders,
+      45_000,
+      async (hop) => {
+        await assertSafeResolvedHost(hop, true);
+      },
+    );
+    if (!pricesOutcome.ok) {
+      if (pricesOutcome.kind === 'unsafe') {
+        return c.json({ error: 'UNSAFE_SYNC_TARGET', message: pricesOutcome.message }, 400);
+      }
+      return c.json(
+        {
+          error: 'SYNC_NETWORK_ERROR',
+          message: `无法连接云端价格快照：${describeNetworkFailure(pricesOutcome.error)}。如开启代理或网络波动请稍后重试`,
+        },
+        502,
+      );
+    }
+    const pricesResponse = pricesOutcome.response;
+    if (pricesResponse.status === 304) {
+      // 价格全量未变化：只刷新同步时间，绝不重导 SQLite。
+      const nextPricesEtag = pricesResponse.headers.get('etag') ?? existingMeta.pricesEtag;
+      const meta = writeSyncMeta(syncMetaPath, {
+        lastCloudUrl: sourceBase,
+        ...(existingMeta.snapshotExportedAt ? { snapshotExportedAt: existingMeta.snapshotExportedAt } : {}),
+        ...(existingMeta.snapshotEtag ? { snapshotEtag: existingMeta.snapshotEtag } : {}),
+        ...(existingMeta.catalogVersion ? { catalogVersion: existingMeta.catalogVersion } : {}),
+        ...(existingMeta.catalogSyncedAt ? { catalogSyncedAt: existingMeta.catalogSyncedAt } : {}),
+        ...(existingMeta.catalogEtag ? { catalogEtag: existingMeta.catalogEtag } : {}),
+        ...(existingMeta.pricesSyncedAt ? { pricesSyncedAt: existingMeta.pricesSyncedAt } : {}),
+        ...(nextPricesEtag ? { pricesEtag: nextPricesEtag } : {}),
+      });
+      return c.json({
+        ok: true,
+        notModified: true,
+        imported: null,
+        meta,
+        stats: getStats(db),
+        syncMode: 'not-modified',
+      });
+    }
+    if (pricesResponse.status === 404) {
+      // 旧服务端没有 v2 增量接口：无缝回退旧全量同步（由调用方继续执行）。
+      try {
+        await pricesResponse.body?.cancel();
+      } catch {
+        // 取消 404 响应体失败不影响回退。
+      }
+      return null;
+    }
+    if (!pricesResponse.ok) {
+      if (isTransientHttpStatus(pricesResponse.status)) {
+        return c.json(
+          {
+            error: 'SYNC_NETWORK_ERROR',
+            message: `云端价格快照暂时不可用（HTTP ${pricesResponse.status}），已自动尝试 ${SYNC_RETRY_DELAYS_MS.length} 次。如开启代理或网络波动请稍后重试`,
+          },
+          502,
+        );
+      }
+      return c.json(
+        {
+          error: 'SYNC_FAILED',
+          message: `云端价格快照请求失败（HTTP ${pricesResponse.status}）`,
+        },
+        502,
+      );
+    }
+    if (pricesOutcome.invalidJson) {
+      return c.json({ error: 'INVALID_SNAPSHOT', message: '云端价格快照不是合法的 JSON' }, 502);
+    }
+    const priceSnapshot = pricesOutcome.json as PublicPriceSnapshot | null;
+    if (
+      !priceSnapshot ||
+      typeof priceSnapshot !== 'object' ||
+      priceSnapshot.version !== 2 ||
+      !Array.isArray(priceSnapshot.observations)
+    ) {
+      return c.json({ error: 'INVALID_SNAPSHOT', message: '云端价格快照格式不兼容' }, 502);
+    }
+
+    const gameCount = Number.isFinite(priceSnapshot.gameCount) ? priceSnapshot.gameCount : 0;
+    const catalogVersion =
+      typeof priceSnapshot.catalogVersion === 'string' ? priceSnapshot.catalogVersion : '';
+    const localGames = getStats(db).games;
+    let catalogUpdated = false;
+    let catalogEtag = existingMeta.catalogEtag ?? null;
+    const needsCatalog =
+      localGames === 0 ||
+      existingMeta.catalogVersion !== priceSnapshot.catalogVersion ||
+      localGames < gameCount;
+
+    if (needsCatalog) {
+      const fetchCatalog = async (url: string) =>
+        fetchSyncJson(
+          fetchImpl,
+          cloudApiBase,
+          url,
+          { accept: 'application/json' },
+          45_000,
+          async (hop) => {
+            await assertSafeResolvedHost(hop, true);
+          },
+        );
+      const importCatalog = (catalog: PublicCatalogSnapshot): Response | null => {
+        if (!catalog || catalog.version !== 2 || !Array.isArray(catalog.games)) {
+          return c.json({ error: 'INVALID_SNAPSHOT', message: '云端目录快照格式不兼容' }, 502);
+        }
+        try {
+          importCatalogSnapshot(db, catalog);
+        } catch (error) {
+          return c.json(
+            {
+              error: 'SNAPSHOT_IMPORT_FAILED',
+              message: `云端目录快照导入失败：${error instanceof Error ? error.message : '未知错误'}`,
+            },
+            502,
+          );
+        }
+        catalogUpdated = true;
+        return null;
+      };
+
+      let needFullCatalog = localGames === 0;
+      if (!needFullCatalog) {
+        const catalogSyncedAt =
+          sameSource && typeof existingMeta.catalogSyncedAt === 'string'
+            ? existingMeta.catalogSyncedAt
+            : null;
+        if (!catalogSyncedAt) {
+          // 没有目录游标（首次升级 / 换云端）时只能全量拉一次目录。
+          needFullCatalog = true;
+        } else {
+          // 先试着只拉新增 / 变更游戏（typically 只省下 84% 带宽的那一步）。
+          const deltaOutcome = await fetchCatalog(
+            `${sourceBase}/api/snapshot/catalog?since=${encodeURIComponent(catalogSyncedAt)}`,
+          );
+          if (!deltaOutcome.ok) {
+            if (deltaOutcome.kind === 'unsafe') {
+              return c.json({ error: 'UNSAFE_SYNC_TARGET', message: deltaOutcome.message }, 400);
+            }
+            return c.json(
+              {
+                error: 'SYNC_NETWORK_ERROR',
+                message: `无法连接云端目录快照：${describeNetworkFailure(deltaOutcome.error)}。如开启代理或网络波动请稍后重试`,
+              },
+              502,
+            );
+          }
+          const deltaResponse = deltaOutcome.response;
+          if (deltaResponse.status === 404) {
+            // 服务端不支持 `?since=`：回退全量目录。
+            try {
+              await deltaResponse.body?.cancel();
+            } catch {
+              // 取消响应体失败不影响全量回退。
+            }
+            needFullCatalog = true;
+          } else if (!deltaResponse.ok) {
+            if (isTransientHttpStatus(deltaResponse.status)) {
+              return c.json(
+                {
+                  error: 'SYNC_NETWORK_ERROR',
+                  message: `云端目录快照暂时不可用（HTTP ${deltaResponse.status}），已自动尝试 ${SYNC_RETRY_DELAYS_MS.length} 次。如开启代理或网络波动请稍后重试`,
+                },
+                502,
+              );
+            }
+            return c.json(
+              {
+                error: 'SYNC_FAILED',
+                message: `云端目录快照请求失败（HTTP ${deltaResponse.status}）`,
+              },
+              502,
+            );
+          } else if (deltaOutcome.invalidJson) {
+            return c.json(
+              { error: 'INVALID_SNAPSHOT', message: '云端目录快照不是合法的 JSON' },
+              502,
+            );
+          } else {
+            const importError = importCatalog(deltaOutcome.json as PublicCatalogSnapshot);
+            if (importError) return importError;
+            const deltaEtag = deltaResponse.headers.get('etag');
+            if (deltaEtag) catalogEtag = deltaEtag;
+            // 增量合并后若仍少于服务端声明数量，说明漏了历史游戏，补一次全量。
+            needFullCatalog = getStats(db).games < gameCount;
+          }
+        }
+      }
+
+      if (needFullCatalog) {
+        const fullOutcome = await fetchCatalog(`${sourceBase}/api/snapshot/catalog`);
+        if (!fullOutcome.ok) {
+          if (fullOutcome.kind === 'unsafe') {
+            return c.json({ error: 'UNSAFE_SYNC_TARGET', message: fullOutcome.message }, 400);
+          }
+          return c.json(
+            {
+              error: 'SYNC_NETWORK_ERROR',
+              message: `无法连接云端目录快照：${describeNetworkFailure(fullOutcome.error)}。如开启代理或网络波动请稍后重试`,
+            },
+            502,
+          );
+        }
+        const fullResponse = fullOutcome.response;
+        if (!fullResponse.ok) {
+          if (isTransientHttpStatus(fullResponse.status)) {
+            return c.json(
+              {
+                error: 'SYNC_NETWORK_ERROR',
+                message: `云端目录快照暂时不可用（HTTP ${fullResponse.status}），已自动尝试 ${SYNC_RETRY_DELAYS_MS.length} 次。如开启代理或网络波动请稍后重试`,
+              },
+              502,
+            );
+          }
+          return c.json(
+            { error: 'SYNC_FAILED', message: `云端目录快照请求失败（HTTP ${fullResponse.status}）` },
+            502,
+          );
+        }
+        if (fullOutcome.invalidJson) {
+          return c.json({ error: 'INVALID_SNAPSHOT', message: '云端目录快照不是合法的 JSON' }, 502);
+        }
+        const importError = importCatalog(fullOutcome.json as PublicCatalogSnapshot);
+        if (importError) return importError;
+        const fullEtag = fullResponse.headers.get('etag');
+        if (fullEtag) catalogEtag = fullEtag;
+      }
+    }
+
+    let imported: ReturnType<typeof importPriceSnapshot>;
+    try {
+      imported = importPriceSnapshot(db, priceSnapshot);
+    } catch (error) {
+      return c.json(
+        {
+          error: 'SNAPSHOT_IMPORT_FAILED',
+          message: `云端价格快照导入失败：${error instanceof Error ? error.message : '未知错误'}`,
+        },
+        502,
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const pricesSyncedAt =
+      typeof priceSnapshot.exportedAt === 'string' && priceSnapshot.exportedAt
+        ? priceSnapshot.exportedAt
+        : nowIso;
+    const nextPricesEtag = pricesResponse.headers.get('etag') ?? existingMeta.pricesEtag ?? null;
+    const meta = writeSyncMeta(syncMetaPath, {
+      lastCloudUrl: sourceBase,
+      ...(existingMeta.snapshotExportedAt ? { snapshotExportedAt: existingMeta.snapshotExportedAt } : {}),
+      ...(existingMeta.snapshotEtag ? { snapshotEtag: existingMeta.snapshotEtag } : {}),
+      ...(catalogVersion ? { catalogVersion } : {}),
+      catalogSyncedAt: catalogUpdated ? nowIso : (existingMeta.catalogSyncedAt ?? nowIso),
+      ...(catalogEtag ? { catalogEtag } : {}),
+      pricesSyncedAt,
+      ...(nextPricesEtag ? { pricesEtag: nextPricesEtag } : {}),
+    });
+    return c.json({
+      ok: true,
+      notModified: false,
+      imported,
+      meta,
+      stats: getStats(db),
+      syncMode: pricesSince ? 'incremental' : 'full',
+      catalogUpdated,
+    });
+  };
+
   const lock = new ProfileLock(lockPath, 'cardradar-desktop', { staleMs: 90_000 });
   const sessionMachine = new SessionMachine({ qrTtlMs: 120_000 });
   const claimHistoryPath = path.join(dataDir, 'claim-history.json');
@@ -1556,6 +2066,9 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
     }
     // P1 ETag 优化：同一云端地址的历史快照若带 ETag，下次带上 If-None-Match 走 304 短路。
     const existingMeta = readSyncMeta(syncMetaPath);
+    // 优先低带宽 v2：prices + 按需 catalog；旧服务端 404 时返回 null，无缝回退下面的旧全量流程。
+    const incremental = await performIncrementalSync(c, sourceBase, existingMeta);
+    if (incremental) return incremental;
     const ifNoneMatch =
       existingMeta.lastCloudUrl === sourceBase && existingMeta.snapshotEtag
         ? existingMeta.snapshotEtag
@@ -2581,6 +3094,165 @@ export function createDesktopRuntime(options: DesktopSidecarOptions = {}): Deskt
         409,
       );
     }
+  });
+
+  /**
+   * 本机永久封面磁盘缓存代理。
+   *
+   * 命中顺序：内置 `media/` → 本机 `media-cache/` → 云端回源并原子落盘。
+   * 只有「未命中」才会消耗云端带宽；回源复用同步链路的 SSRF / 重定向防护。
+   * 必须注册在 `app.route('/', publicApp)` 之前，否则静态目录会先消费 `/media/*`。
+   */
+  app.get('/media/:filename', async (c) => {
+    const filename = c.req.param('filename') ?? '';
+    if (!isValidMediaFilename(filename)) {
+      return c.json({ error: 'INVALID_MEDIA_FILENAME', message: '封面文件名不合法' }, 400);
+    }
+    const contentType = mediaContentType(filename);
+    const immutableHeaders = {
+      'cache-control': MEDIA_IMMUTABLE_CACHE_CONTROL,
+      'content-type': contentType,
+    };
+    const readLocalFile = async (filePath: string): Promise<Buffer | null> => {
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (!stat.isFile()) return null;
+        return await fs.promises.readFile(filePath);
+      } catch {
+        return null;
+      }
+    };
+    const respondWithBytes = (bytes: Buffer, cacheMarker: string): Response => {
+      const payload = new Uint8Array(bytes);
+      return c.body(payload.buffer, 200, {
+        ...immutableHeaders,
+        'content-length': String(payload.byteLength),
+        'x-cardradar-media-cache': cacheMarker,
+      });
+    };
+
+    // 第一优先：随客户端发行的本机图片（零网络）。
+    const bundled = await readLocalFile(path.join(options.mediaDataDir ?? DATA_DIR, 'media', filename));
+    if (bundled) return respondWithBytes(bundled, 'local');
+
+    // 第二优先：本机永久缓存（曾回源过一次），同样零云端带宽。
+    const cacheDir = path.join(dataDir, 'media-cache');
+    const cachedPath = path.join(cacheDir, filename);
+    const cached = await readLocalFile(cachedPath);
+    if (cached) return respondWithBytes(cached, 'hit');
+
+    // 未命中：回源一次。云端地址必须先过 SSRF 白名单，再逐跳校验重定向。
+    if (!isSafeSyncTarget(cloudApiBase, cloudApiBase)) {
+      return c.json(
+        { error: 'UNSAFE_MEDIA_SOURCE', message: '云端地址不在允许范围内，已拒绝回源封面' },
+        502,
+      );
+    }
+    const upstreamUrl = `${cloudApiBase}/media/${encodeURIComponent(filename)}`;
+    let upstream: Response;
+    try {
+      upstream = await fetchSnapshotWithSafeRedirects(
+        fetchImpl,
+        upstreamUrl,
+        cloudApiBase,
+        { accept: 'image/*' },
+        AbortSignal.timeout(15_000),
+        async (hop) => {
+          await assertSafeResolvedHost(hop, true);
+        },
+      );
+    } catch (error) {
+      if (error instanceof UnsafeSyncRedirectError || error instanceof UnsafeResolvedHostError) {
+        return c.json({ error: 'UNSAFE_MEDIA_SOURCE', message: error.message }, 502);
+      }
+      return c.json(
+        {
+          error: 'MEDIA_FETCH_FAILED',
+          message: `封面回源失败：${describeNetworkFailure(error)}`,
+        },
+        502,
+      );
+    }
+    if (!upstream.ok) {
+      try {
+        await upstream.body?.cancel();
+      } catch {
+        // 取消失败不影响错误响应。
+      }
+      if (upstream.status === 404) {
+        return c.json({ error: 'MEDIA_NOT_FOUND', message: '云端没有这张封面' }, 404);
+      }
+      return c.json(
+        { error: 'MEDIA_FETCH_FAILED', message: `封面回源失败（HTTP ${upstream.status}）` },
+        502,
+      );
+    }
+    const upstreamType =
+      (upstream.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    // 只接受图片；显式拒绝 text/html，避免把错误页当封面永久落盘。
+    if (!upstreamType.startsWith('image/') || upstreamType === 'text/html') {
+      try {
+        await upstream.body?.cancel();
+      } catch {
+        // 取消失败不影响错误响应。
+      }
+      return c.json(
+        { error: 'MEDIA_INVALID_CONTENT_TYPE', message: '云端返回的不是图片，已拒绝缓存' },
+        502,
+      );
+    }
+    const declaredLength = Number(upstream.headers.get('content-length') ?? '');
+    if (Number.isFinite(declaredLength) && declaredLength > MEDIA_CACHE_MAX_BYTES) {
+      try {
+        await upstream.body?.cancel();
+      } catch {
+        // 取消失败不影响错误响应。
+      }
+      return c.json(
+        { error: 'MEDIA_TOO_LARGE', message: `封面超过 ${MEDIA_CACHE_MAX_BYTES} 字节上限` },
+        502,
+      );
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = await readResponseBytesWithLimit(upstream, MEDIA_CACHE_MAX_BYTES);
+    } catch (error) {
+      if (error instanceof MediaTooLargeError) {
+        return c.json(
+          { error: 'MEDIA_TOO_LARGE', message: `封面超过 ${MEDIA_CACHE_MAX_BYTES} 字节上限` },
+          502,
+        );
+      }
+      return c.json(
+        {
+          error: 'MEDIA_FETCH_FAILED',
+          message: `封面回源失败：${describeNetworkFailure(error)}`,
+        },
+        502,
+      );
+    }
+    // 原子落盘：临时文件 + rename；并发写同名文件时 rename 覆盖失败也只是少一次缓存。
+    try {
+      await fs.promises.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+      const tmpPath = path.join(
+        cacheDir,
+        `.${filename}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+      );
+      try {
+        await fs.promises.writeFile(tmpPath, bytes, { mode: 0o600 });
+        await fs.promises.rename(tmpPath, cachedPath);
+      } catch {
+        await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+      }
+    } catch {
+      // 缓存目录不可写时仍然把图片回给调用方：只损失下一次的本机命中。
+    }
+    const payload = new Uint8Array(bytes);
+    return c.body(payload.buffer, 200, {
+      ...immutableHeaders,
+      'content-length': String(payload.byteLength),
+      'x-cardradar-media-cache': 'miss',
+    });
   });
 
   // 挂载主只读价格库 API + 静态前端（全部读本机 ~/.cardradar/cardradar.db）

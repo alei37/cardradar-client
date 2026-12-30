@@ -7731,8 +7731,8 @@ html[data-theme="dark"] .tip-field textarea {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: stretch;
-  gap: 18px;
-  margin-top: 22px;
+  gap: 16px;
+  margin-top: 24px;
 }
 
 .special-pick-card {
@@ -7740,7 +7740,7 @@ html[data-theme="dark"] .tip-field textarea {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: 18px;
+  padding: 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--card);
@@ -7766,326 +7766,142 @@ html[data-theme="light"] .special-pick-card:hover {
   box-shadow: var(--shadow-card);
 }
 
-.special-pick-badge {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 9px;
-  border: 1px solid color-mix(in srgb, var(--red) 28%, var(--outline));
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--red) 9%, var(--card));
-  color: var(--red-deep);
-  font-size: 10px;
-  font-weight: 900;
-  line-height: 1.3;
-  letter-spacing: 0.08em;
-}
-
-html[data-theme="dark"] .special-pick-badge {
-  border-color: color-mix(in srgb, var(--red) 40%, var(--outline));
-  background: color-mix(in srgb, var(--red) 18%, var(--card));
-  color: color-mix(in srgb, var(--red) 45%, #ffffff);
-}
-
-/* 官方实拍产品图舞台：纯白影棚底，三张官方图无缝融入 */
+/* 官方实拍产品图展台：纯白展台 + flex 居中，产品四边均匀呼吸且绝不被裁切 */
 .special-pick-visual {
   position: relative;
-  display: grid;
-  place-items: center;
-  height: 212px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 204px;
   min-width: 0;
-  margin-top: 14px;
-  padding: 8px;
+  padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  background: #ffffff;
-  overflow: hidden;
+  /* 中心纯白承托官方产品图（图为白底），只在边缘收一点冷调，不留第二层盒子边 */
+  background: radial-gradient(circle at 50% 32%, #ffffff 0%, #ffffff 58%, #f9fafc 100%);
 }
 
 html[data-theme="dark"] .special-pick-visual {
   border-color: rgba(255, 255, 255, 0.14);
-  background: #ffffff;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  background: radial-gradient(circle at 50% 32%, #ffffff 0%, #fcfdfe 58%, #f4f7fa 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55);
 }
 
 .special-pick-photo {
   display: block;
-  width: 100%;
-  height: 100%;
+  width: auto;
+  height: auto;
   max-width: 100%;
+  max-height: 100%;
+  min-width: 0;
+  min-height: 0;
   object-fit: contain;
-  border-radius: var(--radius-md);
 }
 
 .special-pick-title {
-  margin: 14px 0 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin: 16px 0 0;
   color: var(--text);
   font-family: var(--display);
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 800;
-  line-height: 1.3;
-  letter-spacing: -0.025em;
-  text-wrap: balance;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
 }
 
-.special-pick-subtitle {
-  margin: 6px 0 0;
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.65;
-}
-
-/* 官方参考价 */
-.special-pick-prices {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
-  margin-top: 14px;
-  padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--bg-soft);
-}
-
-html[data-theme="dark"] .special-pick-prices {
-  background: color-mix(in srgb, var(--bg-soft) 58%, var(--card));
-}
-
-.special-pick-msrp {
-  display: block;
-  min-width: 0;
-  padding: 7px 10px;
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--card) 72%, transparent);
-  color: var(--text-muted);
-  font-size: 11.5px;
-  font-weight: 700;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-html[data-theme="dark"] .special-pick-msrp {
-  background: color-mix(in srgb, var(--card) 82%, transparent);
-}
-
-/* 实时百亿补贴最低价面板 */
-.special-pick-live-price {
+/* 价格主视觉：不套盒子，靠 16px 留白与字号阶梯分组 */
+.special-pick-price {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
-  margin-top: 10px;
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--bg-soft);
+  margin-top: 16px;
 }
 
-html[data-theme="dark"] .special-pick-live-price {
-  background: color-mix(in srgb, var(--bg-soft) 58%, var(--card));
-}
-
-.special-pick-live-main {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  min-width: 0;
-}
-
-.special-pick-status-pill {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  padding: 4px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--card) 70%, transparent);
-  color: var(--text-muted);
-  font-size: 10.5px;
-  font-weight: 900;
-  line-height: 1.3;
-  letter-spacing: 0.02em;
-  overflow-wrap: anywhere;
-}
-
-.special-pick-status-pill.is-verified {
-  border-color: color-mix(in srgb, var(--red) 34%, var(--outline));
-  background: color-mix(in srgb, var(--red) 10%, var(--card));
-  color: var(--red-deep);
-}
-
-html[data-theme="dark"] .special-pick-status-pill.is-verified {
-  border-color: color-mix(in srgb, var(--red) 44%, var(--outline));
-  background: color-mix(in srgb, var(--red) 18%, var(--card));
-  color: color-mix(in srgb, var(--red) 42%, #ffffff);
-}
-
-.special-pick-status-pill.is-pending {
-  border-color: var(--outline);
-  background: color-mix(in srgb, var(--card) 70%, transparent);
-  color: var(--text-muted);
-}
-
-.special-pick-status-pill.is-stale {
-  border-color: color-mix(in srgb, #d97706 40%, var(--outline));
-  background: color-mix(in srgb, #f59e0b 12%, var(--card));
-  color: #b45309;
-}
-
-html[data-theme="dark"] .special-pick-status-pill.is-stale {
-  color: #fbbf24;
-}
-
-.special-pick-live-row {
+.special-pick-price-row {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px 8px;
   min-width: 0;
+  margin: 0;
 }
 
-.special-pick-live-label {
-  color: var(--text-muted);
-  font-size: 11.5px;
-  font-weight: 700;
-}
-
-.special-pick-live-amount {
-  color: var(--text);
+.special-pick-amount {
+  color: var(--red-deep);
   font-family: var(--display);
-  font-size: 26px;
+  font-size: 28px;
   font-weight: 900;
-  line-height: 1.1;
+  line-height: 1.05;
   letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
 }
 
-.special-pick-live-original {
-  color: var(--text-muted);
-  font-size: 11.5px;
-  font-weight: 600;
-  text-decoration: line-through;
-  text-decoration-thickness: 1.5px;
+html[data-theme="dark"] .special-pick-amount:not(.is-pending) {
+  color: #ff8a8f;
 }
 
-.special-pick-live-coupon {
-  display: inline-flex;
-  max-width: 100%;
-  padding: 3px 8px;
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--red) 9%, var(--card));
-  color: var(--red-deep);
-  font-size: 10.5px;
+.special-pick-amount.is-pending {
+  color: var(--text-muted);
+  font-size: 15px;
   font-weight: 800;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
+  letter-spacing: 0;
 }
 
-html[data-theme="dark"] .special-pick-live-coupon {
-  background: color-mix(in srgb, var(--red) 16%, var(--card));
-  color: color-mix(in srgb, var(--red) 42%, #ffffff);
-}
-
-.special-pick-live-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 10px;
-  min-width: 0;
+.special-pick-was {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration-thickness: 1.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.special-pick-source {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
-.special-pick-live-pending {
+.special-pick-stale {
+  color: var(--amber);
+  font-weight: 700;
+}
+
+html[data-theme="dark"] .special-pick-stale {
+  color: #fbbf24;
+}
+
+.special-pick-meta {
   margin: 0;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.6;
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 
-.special-pick-highlights {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 14px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.special-pick-highlights li {
-  position: relative;
-  padding-left: 18px;
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.65;
-}
-
-.special-pick-highlights li::before {
-  content: "";
-  position: absolute;
-  top: calc(0.825em - 3px);
-  left: 2px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--red);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 14%, transparent);
-}
-
-/* 购买避坑：暖琥珀色提示框 */
-.special-pick-caution {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin: 14px 0 0;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--amber);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--amber) 8%, var(--card));
-  color: var(--text);
-  font-size: 11.5px;
-  line-height: 1.65;
-}
-
-.special-pick-caution svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
-  color: var(--amber);
-}
-
-.special-pick-caution span {
-  min-width: 0;
-}
-
-html[data-theme="dark"] .special-pick-caution {
-  border-color: var(--line);
-  border-left-color: var(--amber);
-  background: color-mix(in srgb, var(--amber) 10%, var(--card));
-}
-
-html[data-theme="dark"] .special-pick-caution svg {
-  color: var(--amber);
-}
-
+/* 单行操作栏：主按钮占满剩余宽度，次操作宽度贴合文字 */
 .special-pick-actions {
   display: flex;
-  flex-direction: column;
-  gap: 9px;
+  align-items: center;
+  gap: 10px;
   margin-top: auto;
   padding-top: 16px;
 }
 
 .special-pick-actions .button {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 44px;
   padding: 8px 14px;
   border-radius: var(--radius-md);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.3;
   text-align: center;
   white-space: normal;
@@ -8108,17 +7924,36 @@ html[data-theme="dark"] .special-pick-caution svg {
   box-shadow: none;
 }
 
-.special-pick-actions .button.button-ghost {
+.special-pick-more {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px 12px;
   border: 1px solid var(--line);
+  border-radius: var(--radius-md);
   background: transparent;
   color: var(--text);
-  box-shadow: none;
+  font-size: 12.5px;
+  font-weight: 800;
+  line-height: 1.3;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
 }
 
-.special-pick-actions .button.button-ghost:hover {
+.special-pick-more:hover {
   border-color: color-mix(in srgb, var(--red) 34%, var(--outline));
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-  box-shadow: none;
+  color: var(--red-deep);
+}
+
+html[data-theme="dark"] .special-pick-more:hover {
+  color: #ff8a8f;
 }
 
 .special-picks-disclaimer {
@@ -8337,20 +8172,6 @@ html[data-theme="dark"] .guide-page .about-list:not(.about-list-dark) span {
    Responsive — homepage picks & desktop promo
    --------------------------------------------------------------- */
 
-@media (max-width: 1100px) and (min-width: 901px) {
-  .special-pick-card {
-    padding: 15px;
-  }
-
-  .special-pick-visual {
-    height: 188px;
-  }
-
-  .special-pick-title {
-    font-size: 16.5px;
-  }
-}
-
 @media (max-width: 900px) {
   .special-picks-grid,
   .desktop-promo-card {
@@ -8364,19 +8185,6 @@ html[data-theme="dark"] .guide-page .about-list:not(.about-list-dark) span {
     padding-top: 36px;
   }
 
-  .special-pick-card {
-    padding: 16px;
-    border-radius: var(--radius-lg);
-  }
-
-  .special-pick-visual {
-    height: 190px;
-  }
-
-  .special-pick-actions .button {
-    min-height: 44px;
-  }
-
   .desktop-promo-card {
     padding: 22px 18px;
     border-radius: var(--radius-lg);
@@ -8388,14 +8196,6 @@ html[data-theme="dark"] .guide-page .about-list:not(.about-list-dark) span {
 }
 
 @media (max-width: 520px) {
-  .special-pick-actions .button {
-    padding: 9px 12px;
-  }
-
-  .special-pick-live-amount {
-    font-size: 22px;
-  }
-
   .desktop-promo-cmd {
     padding: 5px 5px 5px 9px;
   }
@@ -9488,35 +9288,59 @@ html[data-theme="dark"] .game-card-art::before {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
+  padding: 6px 4px;
+  /* 版本 A 的斜放卡带：四角允许越过封面框，靠 padding 留出倾斜余量 */
+  overflow: visible;
 }
 
 .game-card-cover > img {
+  display: block;
   width: auto;
   height: auto;
-  max-width: 84%;
-  max-height: 100%;
+  max-width: 82%;
+  max-height: 92%;
+  min-width: 0;
+  min-height: 0;
   object-fit: contain;
   border: 0;
   border-radius: var(--radius-md);
   background: transparent;
-  box-shadow: 0 10px 20px -14px rgba(17, 19, 24, 0.45);
-  transform: none;
-  transition: transform var(--duration-normal) var(--ease-standard);
+  box-shadow: 0 12px 24px -12px rgba(20, 22, 26, 0.44);
+  transform: rotate(-2deg);
+  transition: transform 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+html[data-theme="dark"] .game-card-cover > img {
+  box-shadow: 0 12px 24px -12px rgba(0, 0, 0, 0.65);
 }
 
 .game-card:hover .game-card-cover > img {
-  transform: scale(1.03);
+  transform: rotate(1deg) scale(1.035);
 }
 
 .game-card-cover .cover-fallback {
-  width: 72%;
-  max-height: 100%;
+  width: auto;
+  height: 92%;
+  max-width: 82%;
+  max-height: 92%;
+  aspect-ratio: 2 / 3;
+  object-fit: contain;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
   color: var(--text-muted);
   font-size: 14px;
+  box-shadow: 0 12px 24px -12px rgba(20, 22, 26, 0.44);
+  transform: rotate(-2deg);
+  transition: transform 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+html[data-theme="dark"] .game-card-cover .cover-fallback {
+  box-shadow: 0 12px 24px -12px rgba(0, 0, 0, 0.65);
+}
+
+.game-card:hover .game-card-cover .cover-fallback {
+  transform: rotate(1deg) scale(1.035);
 }
 
 .game-card-art-top {
@@ -9775,8 +9599,9 @@ html[data-theme="dark"] .game-card-art::before {
 .price-panel,
 .card-variant-row strong,
 .tip-card-price,
-.special-pick-live-amount,
-.special-pick-msrp,
+.special-pick-amount,
+.special-pick-was,
+.special-pick-meta,
 .rule-index,
 .catalog-count strong,
 .wb-kpi-card > strong,
@@ -9828,6 +9653,17 @@ html[data-theme="dark"] .game-card-art::before {
   .button:active,
   .icon-button:hover {
     transform: none;
+  }
+
+  .game-card-cover > img,
+  .game-card-cover .cover-fallback {
+    transition: none;
+  }
+
+  /* 斜放姿态保留，悬停不再额外摆动 */
+  .game-card:hover .game-card-cover > img,
+  .game-card:hover .game-card-cover .cover-fallback {
+    transform: rotate(-2deg);
   }
 }
 
@@ -10083,6 +9919,12 @@ html[data-theme="dark"] .game-card-art::before {
 
   .game-card-cover {
     aspect-ratio: 1 / 1.04;
+  }
+
+  /* 手机端窄卡：倾角收一档，配合 78% 宽度确保卡带四角不越出展台 */
+  .game-card-cover > img {
+    max-width: 78%;
+    transform: rotate(-1.8deg);
   }
 
   .game-card-body {

@@ -162,6 +162,65 @@ export function resolveCoverUrl(cover: string | null | undefined): string | null
   return `${CLOUD_BASE_URL}${value.startsWith('/') ? '' : '/'}${value}`;
 }
 
+/** 封面图永久本地缓存名（CacheStorage）。 */
+export const COVER_CACHE_NAME = 'cardradar-covers-v1';
+
+/** 只用到 CacheStorage 的三个方法，便于在老 WebView / 单测里优雅降级。 */
+interface CoverCacheLike {
+  match(key: string): Promise<Response | undefined>;
+  put(key: string, response: Response): Promise<void>;
+}
+
+interface CoverCacheStorageLike {
+  open(name: string): Promise<CoverCacheLike>;
+}
+
+/** 取当前环境的 CacheStorage；不支持（老 WebView / 非安全上下文 / 单测）时返回 null。 */
+export function coverCacheStorage(): CoverCacheStorageLike | null {
+  const candidate = (globalThis as { caches?: CoverCacheStorageLike }).caches;
+  if (!candidate || typeof candidate.open !== 'function') return null;
+  return candidate;
+}
+
+/**
+ * 从 CacheStorage 读封面并转成本地 object URL。
+ *
+ * 命中时返回可直接渲染的 `blob:` 地址（零网络请求、断网可显示）；未命中或环境不支持时返回 null。
+ */
+export async function readCoverFromCache(
+  storage: CoverCacheStorageLike,
+  url: string,
+): Promise<string | null> {
+  try {
+    const cache = await storage.open(COVER_CACHE_NAME);
+    const cached = await cache.match(url);
+    if (!cached) return null;
+    const blob = await cached.blob();
+    if (!blob || blob.size === 0) return null;
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把封面写进 CacheStorage 供下次永久复用。
+ *
+ * 只做后台补齐：失败静默忽略，绝不阻塞或影响 `<img>` 的正常展示。
+ */
+export async function storeCoverInCache(storage: CoverCacheStorageLike, url: string): Promise<void> {
+  try {
+    const cache = await storage.open(COVER_CACHE_NAME);
+    const existing = await cache.match(url);
+    if (existing) return;
+    const response = await fetch(url, { mode: 'cors' });
+    if (!response || !response.ok) return;
+    await cache.put(url, response);
+  } catch {
+    // 网络失败 / 配额不足 / 跨域失败都只影响缓存，不影响封面展示。
+  }
+}
+
 /** 只允许浏览器可打开的外链。 */
 export function isHttpUrl(value: string | null | undefined): value is string {
   return typeof value === 'string' && /^https?:\/\//i.test(value.trim());
@@ -174,7 +233,14 @@ export function eshopPriceOf(quote: MobileEshopPriceInput): number | null {
   return discounted ?? regular;
 }
 
-/** 封面图：加载失败时显示明确的文字占位，不留空白框。 */
+/**
+ * 封面图：加载失败时显示明确的文字占位，不留空白框。
+ *
+ * 支持 CacheStorage 时先查本机永久缓存：
+ * - 命中 → `blob:` 本地渲染，零网络请求，断网也能显示，卸载 / 换图时立即 `revokeObjectURL`；
+ * - 未命中 → 先让 `<img>` 用云端地址正常加载（不阻塞首屏），同时后台把响应写入缓存；
+ * - 环境不支持 `caches` 时完全退化为原来的直连加载。
+ */
 export function CoverImage({
   src,
   alt,
@@ -184,26 +250,80 @@ export function CoverImage({
   alt: string;
   className?: string;
 }) {
-  const [failed, setFailed] = useState(false);
   const url = resolveCoverUrl(src);
-  useEffect(() => {
-    setFailed(false);
-  }, [url]);
-  if (!url || failed) {
+  if (!url) {
     return (
       <span className={`cover cover-fallback ${className}`.trim()} aria-hidden="true">
         封面缺失
       </span>
     );
   }
+  // 按 url 做 key：换图时整体重挂载，保证“先查缓存再决定是否联网”不会闪一次云端请求。
+  return <CoverImageContent key={url} url={url} alt={alt} className={className} />;
+}
+
+/** CoverImage 的实际渲染体：一个 url 一个实例，卸载时释放 object URL。 */
+function CoverImageContent({ url, alt, className }: { url: string; alt: string; className: string }) {
+  const [failed, setFailed] = useState(false);
+  const [cachedUrl, setCachedUrl] = useState<string | null>(null);
+  const [cachePending, setCachePending] = useState<boolean>(() => coverCacheStorage() !== null);
+
+  useEffect(() => {
+    const storage = coverCacheStorage();
+    if (!storage) {
+      setCachePending(false);
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    void (async () => {
+      const cached = await readCoverFromCache(storage, url);
+      if (cancelled) {
+        if (cached) URL.revokeObjectURL(cached);
+        return;
+      }
+      objectUrl = cached;
+      setCachedUrl(cached);
+      setCachePending(false);
+      if (!cached) void storeCoverInCache(storage, url);
+    })();
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+      }
+    };
+  }, [url]);
+
+  const handleError = () => {
+    // 本地缓存图坏掉时退回云端直连一次，仍失败才显示占位。
+    if (cachedUrl) {
+      URL.revokeObjectURL(cachedUrl);
+      setCachedUrl(null);
+      return;
+    }
+    setFailed(true);
+  };
+
+  if (failed) {
+    return (
+      <span className={`cover cover-fallback ${className}`.trim()} aria-hidden="true">
+        封面缺失
+      </span>
+    );
+  }
+  if (cachePending) {
+    return <span className={`cover cover-loading ${className}`.trim()} aria-hidden="true" />;
+  }
   return (
     <img
       className={`cover ${className}`.trim()}
-      src={url}
+      src={cachedUrl ?? url}
       alt={alt}
       loading="lazy"
       decoding="async"
-      onError={() => setFailed(true)}
+      onError={handleError}
     />
   );
 }

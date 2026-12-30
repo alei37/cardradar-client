@@ -275,10 +275,34 @@ export type FetchLike = (
   init?: { method?: string; headers?: Record<string, string>; body?: string },
 ) => Promise<FetchResponseLike>;
 
+/** 本机快照记录（IndexedDB `snapshot/public`）。新增字段全部可选，兼容旧记录。 */
 interface SnapshotRecord {
   payload: MobileSnapshotPayload;
   etag: string | null;
   lastSyncedAt: string;
+  /** 服务端目录指纹（v2 快照才有）。 */
+  catalogVersion?: string | null;
+  /** 最近一次成功拉取目录的时间游标（`/api/snapshot/catalog?since=` 用）。 */
+  catalogSyncedAt?: string | null;
+  /** 最近一次成功同步价格快照的时间（服务端导出时间）。 */
+  pricesSyncedAt?: string | null;
+}
+
+/** 同步元信息：v2 增量同步写入；旧服务端全量同步时留空。 */
+export interface SnapshotSyncMeta {
+  catalogVersion?: string | null;
+  catalogSyncedAt?: string | null;
+  pricesSyncedAt?: string | null;
+}
+
+/** 读出的本机快照记录：结构不合法时 `payload` 为 null，其余游标原样保留。 */
+interface LocalSnapshotRecord {
+  payload: MobileSnapshotPayload | null;
+  etag: string | null;
+  lastSyncedAt: string | null;
+  catalogVersion: string | null;
+  catalogSyncedAt: string | null;
+  pricesSyncedAt: string | null;
 }
 
 /** 校验并归一化公开快照；结构不合法时抛出中文错误。 */
@@ -464,8 +488,8 @@ export function buildMobileGameSummaries(
   });
 }
 
-/** 读取本机快照状态（含 48h 有效最低价索引）。 */
-export async function readSnapshotState(now: Date = new Date()): Promise<MobileSnapshotState> {
+/** 读取本机快照记录（含 v2 同步游标；旧 IndexedDB 记录缺字段时返回 null）。 */
+async function readSnapshotRecord(): Promise<LocalSnapshotRecord> {
   const store = await getStore(SNAPSHOT_STORE);
   const record = asRecord(await store.get(SNAPSHOT_KEY));
   const payload = record ? asRecord(record.payload) : null;
@@ -477,32 +501,57 @@ export async function readSnapshotState(now: Date = new Date()): Promise<MobileS
       snapshot = null;
     }
   }
-  const offers = computeFreshBestOffers(snapshot, now);
   return {
     payload: snapshot,
     etag: record ? (asString(record.etag) ?? null) : null,
     lastSyncedAt: record ? (asString(record.lastSyncedAt) ?? null) : null,
+    catalogVersion: record ? (asString(record.catalogVersion) ?? null) : null,
+    catalogSyncedAt: record ? (asString(record.catalogSyncedAt) ?? null) : null,
+    pricesSyncedAt: record ? (asString(record.pricesSyncedAt) ?? null) : null,
+  };
+}
+
+/** 读取本机快照状态（含 48h 有效最低价索引与 v2 同步游标）。 */
+export async function readSnapshotState(now: Date = new Date()): Promise<MobileSnapshotState> {
+  const record = await readSnapshotRecord();
+  const snapshot = record.payload;
+  const offers = computeFreshBestOffers(snapshot, now);
+  return {
+    payload: snapshot,
+    etag: record.etag,
+    lastSyncedAt: record.lastSyncedAt,
+    catalogVersion: record.catalogVersion,
+    catalogSyncedAt: record.catalogSyncedAt,
+    pricesSyncedAt: record.pricesSyncedAt,
     gameCount: snapshot?.games.length ?? 0,
     offerCount: snapshot?.observations.length ?? 0,
     offers,
   };
 }
 
-/** 直接写入快照（离线导入 / 单测用）。 */
+/** 直接写入快照（离线导入 / 单测用）；`meta` 缺省时 v2 游标保持为空。 */
 export async function writeSnapshotPayload(
   payload: MobileSnapshotPayload,
   etag: string | null = null,
   lastSyncedAt: string = new Date().toISOString(),
+  meta: SnapshotSyncMeta = {},
 ): Promise<void> {
   const store = await getStore(SNAPSHOT_STORE);
-  const record: SnapshotRecord = { payload, etag, lastSyncedAt };
+  const record: SnapshotRecord = {
+    payload,
+    etag,
+    lastSyncedAt,
+    catalogVersion: meta.catalogVersion ?? null,
+    catalogSyncedAt: meta.catalogSyncedAt ?? null,
+    pricesSyncedAt: meta.pricesSyncedAt ?? null,
+  };
   await store.set(SNAPSHOT_KEY, record);
 }
 
 export interface SyncSnapshotOptions {
   /** 云端根地址，例如 `https://cardradar.cc`。 */
   cloudUrl: string;
-  /** 上次同步拿到的 ETag；传空表示全量拉取。 */
+  /** 上次同步拿到的 ETag；显式传 `null` 表示强制全量（不发 `If-None-Match`），不传则复用本机已存 ETag。 */
   etag?: string | null;
   fetchImpl?: FetchLike;
   /** 瞬时失败重试的总尝试次数（默认 3）。 */
@@ -521,6 +570,14 @@ export type SyncSnapshotResult =
       lastSyncedAt: string;
       games: number;
       offers: number;
+      /** 本次写入的目录指纹（v2 快照；旧服务端全量同步时为 null）。 */
+      catalogVersion?: string | null;
+      /** 本次目录游标；跳过目录下载时沿用本地已有值。 */
+      catalogSyncedAt?: string | null;
+      /** 本次价格快照的服务端导出时间。 */
+      pricesSyncedAt?: string | null;
+      /** 本次是否真的请求了 `/api/snapshot/catalog`（用于验证零目录流量）。 */
+      catalogFetched?: boolean;
     }
   | { ok: false; error: string; status?: number };
 
@@ -541,30 +598,27 @@ function isTransientStatus(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
+/** 单次快照请求的归一化结果（价格 / 目录 / 旧全量共用同一套重试逻辑）。 */
+type SnapshotFetchResult =
+  | { kind: 'notModified'; etag: string | null }
+  | { kind: 'ok'; body: unknown; etag: string | null }
+  | { kind: 'notFound' }
+  | { kind: 'error'; error: string; status?: number };
+
 /**
- * 从云端同步公开价格快照。
+ * 拉取一个快照类 JSON 接口。
  *
- * - 带 `If-None-Match`；命中 304 时返回 `{ ok: true, notModified: true }` 且**不清空本地库**；
- * - 网络异常 / 502 / 503 / 504 自动重试（默认 3 次尝试，指数退避）；
- * - 其余失败返回中文错误，离线状态保留原有快照。
+ * - 网络异常 / 502 / 503 / 504 / 非法 JSON 自动重试（指数退避，最多 `attempts` 次）；
+ * - 304 直接返回，不重试；404 直接返回，交给调用方回退旧接口（避免把老服务端的 404 当瞬时故障）；
+ * - 其余非 2xx 立刻返回中文错误。
  */
-export async function syncSnapshotFromCloud(options: SyncSnapshotOptions): Promise<SyncSnapshotResult> {
-  const base = typeof options.cloudUrl === 'string' ? options.cloudUrl.trim().replace(/\/+$/, '') : '';
-  if (!base) return { ok: false, error: '同步失败：云端地址为空' };
-  const endpoint = `${base}/api/snapshot`;
-  const attempts = Math.max(1, Math.min(5, Math.floor(options.attempts ?? 3)));
-  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 300);
-  let fetchImpl: FetchLike;
-  try {
-    fetchImpl = options.fetchImpl ?? defaultFetch();
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
-
-  const headers: Record<string, string> = { accept: 'application/json' };
-  const etag = typeof options.etag === 'string' && options.etag.trim() ? options.etag.trim() : '';
-  if (etag) headers['If-None-Match'] = etag;
-
+async function fetchSnapshotJson(
+  endpoint: string,
+  headers: Record<string, string>,
+  fetchImpl: FetchLike,
+  attempts: number,
+  retryDelayMs: number,
+): Promise<SnapshotFetchResult> {
   let lastError = '';
   let lastStatus: number | undefined;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -579,15 +633,11 @@ export async function syncSnapshotFromCloud(options: SyncSnapshotOptions): Promi
     }
 
     if (response.status === 304) {
-      const record = asRecord(await (await getStore(SNAPSHOT_STORE)).get(SNAPSHOT_KEY));
-      return {
-        ok: true,
-        notModified: true,
-        etag: response.headers?.get('etag') ?? etag ?? null,
-        lastSyncedAt: record ? (asString(record.lastSyncedAt) ?? null) : null,
-      };
+      return { kind: 'notModified', etag: response.headers?.get('etag') ?? null };
     }
-
+    if (response.status === 404) {
+      return { kind: 'notFound' };
+    }
     if (!response.ok) {
       lastStatus = response.status;
       lastError = `同步失败：云端返回 HTTP ${response.status}`;
@@ -595,42 +645,270 @@ export async function syncSnapshotFromCloud(options: SyncSnapshotOptions): Promi
         await sleep(retryDelayMs * attempt);
         continue;
       }
-      return { ok: false, error: lastError, status: response.status };
+      return { kind: 'error', error: lastError, status: response.status };
     }
 
-    let raw: unknown;
+    let body: unknown;
     try {
-      raw = await response.json();
+      body = await response.json();
     } catch {
       lastError = '同步失败：云端返回的不是合法 JSON';
       if (attempt < attempts) {
         await sleep(retryDelayMs * attempt);
         continue;
       }
-      return { ok: false, error: lastError };
+      return { kind: 'error', error: lastError };
     }
+    return { kind: 'ok', body, etag: response.headers?.get('etag') ?? null };
+  }
+  return { kind: 'error', error: lastError || '同步失败：重试次数已用尽', status: lastStatus };
+}
 
-    let snapshot: MobileSnapshotPayload;
-    try {
-      snapshot = parseMobileSnapshot(raw);
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+/** 目录接口解析结果。 */
+type CatalogFetchResult =
+  | { ok: true; games: Game[]; syncedAt: string | null }
+  | { ok: false; error: string; status?: number };
+
+/** 只保留带非空 `id` 的游戏对象，脏数据不会污染本机目录。 */
+function normalizeCatalogGames(raw: unknown[]): Game[] {
+  const games: Game[] = [];
+  for (const entry of raw) {
+    const record = asRecord(entry);
+    if (!record) continue;
+    const id = asString(record.id)?.trim();
+    if (!id) continue;
+    games.push(entry as Game);
+  }
+  return games;
+}
+
+/** 按 `id` 幂等合并游戏目录：已有游戏原位更新，新增游戏追加。 */
+function mergeGamesById(base: Game[], incoming: Game[]): Game[] {
+  const merged = base.slice();
+  const indexById = new Map<string, number>();
+  merged.forEach((game, index) => {
+    if (game && typeof game.id === 'string') indexById.set(game.id, index);
+  });
+  for (const game of incoming) {
+    const id = game && typeof game.id === 'string' ? game.id : '';
+    if (!id) continue;
+    const index = indexById.get(id);
+    if (index === undefined) {
+      indexById.set(id, merged.length);
+      merged.push(game);
+    } else {
+      merged[index] = game;
     }
+  }
+  return merged;
+}
 
-    const responseEtag = response.headers?.get('etag') ?? null;
-    const lastSyncedAt = new Date().toISOString();
-    await writeSnapshotPayload(snapshot, responseEtag, lastSyncedAt);
+/** 请求 `/api/snapshot/catalog`（带 `since` 为增量，否则全量）。 */
+async function fetchCatalogSnapshot(
+  url: string,
+  fetchImpl: FetchLike,
+  attempts: number,
+  retryDelayMs: number,
+): Promise<CatalogFetchResult> {
+  const outcome = await fetchSnapshotJson(
+    url,
+    { accept: 'application/json' },
+    fetchImpl,
+    attempts,
+    retryDelayMs,
+  );
+  if (outcome.kind === 'notModified') return { ok: true, games: [], syncedAt: null };
+  if (outcome.kind === 'notFound') {
+    return { ok: false, error: '同步失败：云端缺少游戏目录接口（HTTP 404）', status: 404 };
+  }
+  if (outcome.kind === 'error') return { ok: false, error: outcome.error, status: outcome.status };
+  const record = asRecord(outcome.body);
+  if (!record || record.version !== 2 || !Array.isArray(record.games)) {
+    return { ok: false, error: '同步失败：云端游戏目录格式不正确（需要 version=2）' };
+  }
+  return {
+    ok: true,
+    games: normalizeCatalogGames(asArray(record.games)),
+    syncedAt: asString(record.exportedAt),
+  };
+}
+
+/** 按旧接口的全量快照写入本机（保持 `version: 1` 内部结构与既有行为）。 */
+async function applyLegacySnapshot(raw: unknown, responseEtag: string | null): Promise<SyncSnapshotResult> {
+  let snapshot: MobileSnapshotPayload;
+  try {
+    snapshot = parseMobileSnapshot(raw);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  const lastSyncedAt = new Date().toISOString();
+  await writeSnapshotPayload(snapshot, responseEtag, lastSyncedAt);
+  return {
+    ok: true,
+    notModified: false,
+    snapshot,
+    etag: responseEtag,
+    lastSyncedAt,
+    games: snapshot.games.length,
+    offers: snapshot.observations.length,
+  };
+}
+
+/** 旧版全量流程：`GET <base>/api/snapshot`（带 `If-None-Match`，304 不清空本地库）。 */
+async function syncLegacySnapshot(
+  base: string,
+  etag: string,
+  fetchImpl: FetchLike,
+  attempts: number,
+  retryDelayMs: number,
+): Promise<SyncSnapshotResult> {
+  const headers: Record<string, string> = { accept: 'application/json' };
+  if (etag) headers['If-None-Match'] = etag;
+  const outcome = await fetchSnapshotJson(`${base}/api/snapshot`, headers, fetchImpl, attempts, retryDelayMs);
+  if (outcome.kind === 'notModified') {
+    const record = await readSnapshotRecord();
     return {
       ok: true,
-      notModified: false,
-      snapshot,
-      etag: responseEtag,
-      lastSyncedAt,
-      games: snapshot.games.length,
-      offers: snapshot.observations.length,
+      notModified: true,
+      etag: outcome.etag ?? (etag || null),
+      lastSyncedAt: record.lastSyncedAt,
     };
   }
-  return { ok: false, error: lastError || '同步失败：重试次数已用尽', status: lastStatus };
+  if (outcome.kind === 'notFound') {
+    return { ok: false, error: '同步失败：云端返回 HTTP 404', status: 404 };
+  }
+  if (outcome.kind === 'error') return { ok: false, error: outcome.error, status: outcome.status };
+  return applyLegacySnapshot(outcome.body, outcome.etag);
+}
+
+/**
+ * 从云端同步公开价格快照。
+ *
+ * 优先走低带宽 v2 增量接口：
+ * 1. `GET /api/snapshot/prices`（带 `If-None-Match`；304 直接返回且**不清空本地库**）；
+ * 2. 若价格快照的 `catalogVersion` 与本机一致且游戏数量齐备 → **零目录流量**；
+ * 3. 否则先按 `catalogSyncedAt` 拉 `/api/snapshot/catalog?since=` 并幂等合并，数量仍不足再全量刷新；
+ * 4. 老服务端没有 v2 接口时（404）无缝回退 `/api/snapshot` 全量流程。
+ *
+ * - 网络异常 / 502 / 503 / 504 自动重试（默认 3 次尝试，指数退避）；
+ * - 其余失败返回中文错误，离线状态保留原有快照。
+ */
+export async function syncSnapshotFromCloud(options: SyncSnapshotOptions): Promise<SyncSnapshotResult> {
+  const base = typeof options.cloudUrl === 'string' ? options.cloudUrl.trim().replace(/\/+$/, '') : '';
+  if (!base) return { ok: false, error: '同步失败：云端地址为空' };
+  const attempts = Math.max(1, Math.min(5, Math.floor(options.attempts ?? 3)));
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 300);
+  let fetchImpl: FetchLike;
+  try {
+    fetchImpl = options.fetchImpl ?? defaultFetch();
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+
+  const local = await readSnapshotRecord();
+  const localGames = local.payload?.games ?? [];
+  const hasLocalSnapshot = local.payload !== null && localGames.length > 0;
+  // 显式传 `etag: null` 表示强制全量；不传则复用本机已存 ETag（v2 下可直接换 304）。
+  const etag = (options.etag !== undefined ? (options.etag ?? '') : (local.etag ?? '')).trim();
+
+  const priceHeaders: Record<string, string> = { accept: 'application/json' };
+  if (hasLocalSnapshot && etag) priceHeaders['If-None-Match'] = etag;
+
+  const priceOutcome = await fetchSnapshotJson(
+    `${base}/api/snapshot/prices`,
+    priceHeaders,
+    fetchImpl,
+    attempts,
+    retryDelayMs,
+  );
+  if (priceOutcome.kind === 'notModified') {
+    return {
+      ok: true,
+      notModified: true,
+      etag: priceOutcome.etag ?? (etag || null),
+      lastSyncedAt: local.lastSyncedAt,
+    };
+  }
+  if (priceOutcome.kind === 'notFound') {
+    // 老服务端没有 v2 价格接口：无缝回退旧全量流程，行为与改造前完全一致。
+    return syncLegacySnapshot(base, etag, fetchImpl, attempts, retryDelayMs);
+  }
+  if (priceOutcome.kind === 'error') {
+    return { ok: false, error: priceOutcome.error, status: priceOutcome.status };
+  }
+
+  const priceBody = asRecord(priceOutcome.body);
+  if (!priceBody || priceBody.version !== 2 || !Array.isArray(priceBody.observations)) {
+    // 200 但不是 v2 价格快照（老服务端 / 代理直接回旧快照）：按旧全量结构落库。
+    return applyLegacySnapshot(priceOutcome.body, priceOutcome.etag);
+  }
+
+  const catalogVersion = asString(priceBody.catalogVersion);
+  const rawGameCount = asFiniteNumber(priceBody.gameCount);
+  const gameCount = rawGameCount != null && rawGameCount > 0 ? Math.floor(rawGameCount) : 0;
+  const exportedAt = asString(priceBody.exportedAt) ?? new Date().toISOString();
+  const observations = asArray(priceBody.observations) as PriceObservationInput[];
+  const dailyBest = asArray(priceBody.dailyBest) as MobileDailyBestRow[];
+  const eshopPrices = asArray(priceBody.eshopPrices) as MobileEshopPriceInput[];
+  const fxRates = (asRecord(priceBody.fxRates) ?? {}) as Record<string, number>;
+  const stats = asRecord(priceBody.stats);
+
+  let games = localGames;
+  let catalogSyncedAt = local.catalogSyncedAt;
+  let catalogFetched = false;
+  const localCount = games.length;
+  const versionChanged = local.catalogVersion !== catalogVersion;
+  // 目录完整且指纹一致时完全跳过目录请求（零目录流量）。
+  if (localCount === 0 || versionChanged || localCount < gameCount) {
+    if (localCount > 0 && catalogSyncedAt) {
+      const sinceUrl = `${base}/api/snapshot/catalog?since=${encodeURIComponent(catalogSyncedAt)}`;
+      const incremental = await fetchCatalogSnapshot(sinceUrl, fetchImpl, attempts, retryDelayMs);
+      if (!incremental.ok) return { ok: false, error: incremental.error, status: incremental.status };
+      games = mergeGamesById(games, incremental.games);
+      catalogSyncedAt = incremental.syncedAt ?? new Date().toISOString();
+      catalogFetched = true;
+    }
+    if (localCount === 0 || games.length < gameCount) {
+      const full = await fetchCatalogSnapshot(`${base}/api/snapshot/catalog`, fetchImpl, attempts, retryDelayMs);
+      if (!full.ok) return { ok: false, error: full.error, status: full.status };
+      // 全量目录是权威来源：直接用服务端列表替换本机目录。
+      games = full.games;
+      catalogSyncedAt = full.syncedAt ?? new Date().toISOString();
+      catalogFetched = true;
+    }
+  }
+
+  const payload: MobileSnapshotPayload = {
+    version: 1,
+    exportedAt,
+    games,
+    observations,
+    dailyBest,
+    fxRates,
+    eshopPrices,
+  };
+  if (stats) payload.stats = stats as MobileSnapshotPayload['stats'];
+
+  const responseEtag = priceOutcome.etag ?? (etag || null);
+  const lastSyncedAt = new Date().toISOString();
+  await writeSnapshotPayload(payload, responseEtag, lastSyncedAt, {
+    catalogVersion,
+    catalogSyncedAt,
+    pricesSyncedAt: exportedAt,
+  });
+  return {
+    ok: true,
+    notModified: false,
+    snapshot: payload,
+    etag: responseEtag,
+    lastSyncedAt,
+    games: games.length,
+    offers: observations.length,
+    catalogVersion,
+    catalogSyncedAt,
+    pricesSyncedAt: exportedAt,
+    catalogFetched,
+  };
 }
 
 // ---------------------------------------------------------------------------

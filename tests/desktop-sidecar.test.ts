@@ -30,10 +30,23 @@ import {
   type DesktopBrowser,
 } from '../apps/desktop/src/pdd-browser-adapter.ts';
 import type { ClientReleaseManifest, ClientUpdateState } from '../packages/shared/src/index.ts';
-import { exportPublicSnapshot, ingestObservations, openDb } from '../packages/local-db/src/index.ts';
+import {
+  exportCatalogSnapshot,
+  exportPriceSnapshot,
+  exportPublicSnapshot,
+  ingestObservations,
+  openDb,
+} from '../packages/local-db/src/index.ts';
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'cardradar-desktop-'));
+}
+
+function jsonResponse(body: unknown, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
 }
 
 function insertTestGame(
@@ -904,11 +917,15 @@ test('desktop sidecar syncs cloud snapshot, stores local wallet, and estimates p
   const snapshot = exportPublicSnapshot(cloudDb);
   cloudDb.close();
 
-  const mockFetch = (async () =>
-    new Response(JSON.stringify(snapshot), {
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    // 旧服务端没有 v2 增量接口：模拟 404，验证 sidecar 无缝回退 /api/snapshot。
+    if (url.endsWith('/api/snapshot/prices')) return new Response(null, { status: 404 });
+    return new Response(JSON.stringify(snapshot), {
       status: 200,
       headers: { 'content-type': 'application/json' },
-    })) as unknown as typeof fetch;
+    });
+  }) as unknown as typeof fetch;
 
   const runtime = createDesktopRuntime({
     dataDir: dir,
@@ -1962,6 +1979,7 @@ test('desktop sync rejects SSRF targets while allowing configured same-origin (P
   const mockFetch = (async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     calls.push(url);
+    if (url.endsWith('/api/snapshot/prices')) return new Response(null, { status: 404 });
     return new Response(JSON.stringify(snapshot), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -1987,8 +2005,10 @@ test('desktop sync rejects SSRF targets while allowing configured same-origin (P
       body: JSON.stringify({}),
     });
     assert.equal(sameOrigin.status, 200);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0], 'http://127.0.0.1:18999/api/snapshot');
+    // v2 先行：先请求增量价格接口，旧服务端 404 后再回退旧全量快照。
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0], 'http://127.0.0.1:18999/api/snapshot/prices');
+    assert.equal(calls[1], 'http://127.0.0.1:18999/api/snapshot');
 
     for (const target of [
       'http://127.0.0.1:1234',
@@ -2018,7 +2038,7 @@ test('desktop sync rejects SSRF targets while allowing configured same-origin (P
       const body = (await res.json()) as { error: string };
       assert.equal(body.error, 'INVALID_CLOUD_URL');
     }
-    assert.equal(calls.length, 1, '被拒绝的目标绝不发起真实请求');
+    assert.equal(calls.length, 2, '被拒绝的目标绝不发起真实请求');
   } finally {
     await runtime.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2052,7 +2072,10 @@ test('desktop sync sends If-None-Match and short-circuits on 304 without re-impo
   cloudDb.close();
 
   const seenIfNoneMatch: string[] = [];
-  const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    // 旧服务端：增量价格接口 404，回退 /api/snapshot 继续用 snapshotEtag 走 304。
+    if (url.endsWith('/api/snapshot/prices')) return new Response(null, { status: 404 });
     const header = new Headers(init?.headers).get('if-none-match');
     seenIfNoneMatch.push(header ?? '');
     if (header === '"snapshot-v1"') {
@@ -2751,7 +2774,7 @@ test('/api/local/sync 首次 fetch failed（瞬时网络异常）后自动重试
   const dir = tmpDir();
   const snapshot = { version: 1, exportedAt: new Date().toISOString(), games: [] };
   let calls = 0;
-  const mockFetch = (async () => {
+  const mockFetch = (async (input: RequestInfo | URL) => {
     calls += 1;
     if (calls === 1) {
       // Node 的 fetch 在网络不可达时抛 TypeError('fetch failed')，底层原因挂在 cause 上。
@@ -2759,6 +2782,9 @@ test('/api/local/sync 首次 fetch failed（瞬时网络异常）后自动重试
       (failure as { cause?: unknown }).cause = new Error('getaddrinfo EAI_AGAIN cardradar.cc');
       throw failure;
     }
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    // 第二次尝试命中旧服务端的 404 → 回退 /api/snapshot 完成全量导入。
+    if (url.endsWith('/api/snapshot/prices')) return new Response(null, { status: 404 });
     return new Response(JSON.stringify(snapshot), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -2791,7 +2817,7 @@ test('/api/local/sync 首次 fetch failed（瞬时网络异常）后自动重试
     assert.equal(json.ok, true);
     assert.equal(json.notModified, false);
     assert.equal(json.imported?.games, 0);
-    assert.equal(calls, 2, '首次 fetch failed 后应再请求一次');
+    assert.equal(calls, 3, '首次 fetch failed 后重试，404 回退旧快照共 3 次请求');
   } finally {
     await runtime.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2802,7 +2828,9 @@ test('/api/local/sync 重复同步返回 304 notModified: true 且 imported 为 
   const dir = tmpDir();
   const snapshot = { version: 1, exportedAt: new Date().toISOString(), games: [] };
   const seenIfNoneMatch: string[] = [];
-  const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/api/snapshot/prices')) return new Response(null, { status: 404 });
     const header = new Headers(init?.headers).get('if-none-match');
     seenIfNoneMatch.push(header ?? '');
     if (header === '"snap-304"') return new Response(null, { status: 304 });
@@ -2994,7 +3022,8 @@ test('desktop sync disables automatic redirects and validates every hop against 
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     calls.push({ url, redirect: init?.redirect });
-    if (url === 'http://127.0.0.1:18999/api/snapshot') {
+    // 增量 prices 与旧 snapshot 都返回跳到云元数据的 302：第一次跳转就必须被拦截。
+    if (url.startsWith('http://127.0.0.1:18999/api/snapshot')) {
       return new Response(null, {
         status: 302,
         headers: { location: 'http://169.254.169.254/latest/meta-data' },
@@ -3561,7 +3590,7 @@ test('runtime.close still releases lock/db and force-cleans when adapter.dispose
 test('/api/local/sync retries mid-stream body timeouts and reports SYNC_NETWORK_ERROR instead of INVALID_SNAPSHOT', async () => {
   const dir = tmpDir();
   let calls = 0;
-  const mockFetch = (async () => {
+  const mockFetch = (async (input: RequestInfo | URL) => {
     calls += 1;
     if (calls === 1) {
       return {
@@ -3575,6 +3604,9 @@ test('/api/local/sync retries mid-stream body timeouts and reports SYNC_NETWORK_
         },
       } as unknown as Response;
     }
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    // 重试后命中旧服务端 404 → 回退 /api/snapshot 拿到合法旧快照。
+    if (url.endsWith('/api/snapshot/prices')) return new Response(null, { status: 404 });
     return new Response(
       JSON.stringify({
         version: 1,
@@ -3607,7 +3639,7 @@ test('/api/local/sync retries mid-stream body timeouts and reports SYNC_NETWORK_
       body: JSON.stringify({}),
     });
     assert.equal(okRes.status, 200);
-    assert.equal(calls, 2, '响应体读取中途超时应自动重试');
+    assert.equal(calls, 3, '响应体读取中途超时应自动重试，随后 404 回退旧快照');
 
     // 连续三次响应体读取超时应返回 SYNC_NETWORK_ERROR，而不是误报 INVALID_SNAPSHOT。
     const failDir = tmpDir();
@@ -3650,6 +3682,283 @@ test('/api/local/sync retries mid-stream body timeouts and reports SYNC_NETWORK_
       await failRuntime.close();
       fs.rmSync(failDir, { recursive: true, force: true });
     }
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop v2 incremental sync requests prices first and skips catalog when catalogVersion is stable', async () => {
+  const dir = tmpDir();
+  const cloudDb = openDb(':memory:');
+  const firstAt = new Date(Date.now() - 120_000).toISOString();
+  const insertCloudGame = (id: string, slug: string, title: string, updatedAt: string) => {
+    cloudDb
+      .prepare(
+        `INSERT INTO games (id, slug, title_zh, title_original, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, slug, title, title, updatedAt, updatedAt);
+  };
+  const ingestCloudObservation = (goodsId: string, gameId: string, observedAt: string) => {
+    ingestObservations(cloudDb, [
+      {
+        goodsId,
+        gameId,
+        title: `${gameId} 港版`,
+        listPrice: 299,
+        finalPrice: 259,
+        subsidy: true,
+        verifiedSubsidy: true,
+        source: 'activity',
+        observedAt,
+      },
+    ]);
+  };
+  insertCloudGame('g-inc-1', 'inc-one', '增量游戏 1', firstAt);
+  insertCloudGame('g-inc-2', 'inc-two', '增量游戏 2', firstAt);
+  ingestCloudObservation('inc-goods-1', 'g-inc-1', firstAt);
+  ingestCloudObservation('inc-goods-2', 'g-inc-2', firstAt);
+
+  const requested: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(url);
+    const since = parsed.searchParams.get('since');
+    requested.push(`${parsed.pathname}${since ? '?since=' : ''}`);
+    if (parsed.pathname === '/api/snapshot/prices') {
+      return jsonResponse(exportPriceSnapshot(cloudDb, { since }));
+    }
+    if (parsed.pathname === '/api/snapshot/catalog') {
+      return jsonResponse(exportCatalogSnapshot(cloudDb, { since }));
+    }
+    if (parsed.pathname === '/api/snapshot') return jsonResponse(exportPublicSnapshot(cloudDb));
+    return new Response(null, { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-v2',
+    cloudApiBase: 'https://cardradar.cc',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-v2',
+    'content-type': 'application/json',
+  };
+  const sync = async () =>
+    runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+  type SyncBody = {
+    ok: boolean;
+    notModified: boolean;
+    syncMode: string;
+    catalogUpdated: boolean;
+    imported: { observationsInserted: number } | null;
+    stats: { games: number };
+    meta: { catalogVersion?: string; pricesSyncedAt?: string; catalogSyncedAt?: string };
+  };
+
+  try {
+    // 1. 首次同步：价格 + 全量目录。
+    const first = await sync();
+    assert.equal(first.status, 200);
+    const firstJson = (await first.json()) as SyncBody;
+    assert.equal(firstJson.notModified, false);
+    assert.equal(firstJson.syncMode, 'full');
+    assert.equal(firstJson.catalogUpdated, true);
+    assert.deepEqual(requested, ['/api/snapshot/prices', '/api/snapshot/catalog']);
+    assert.equal(firstJson.meta.catalogVersion, exportPriceSnapshot(cloudDb).catalogVersion);
+    assert.ok(firstJson.stats.games >= 2, '目录必须先于价格导入，游戏数量应包含云端两款');
+
+    // 2. 仅价格变化：catalogVersion 不变 → 完全不请求目录。
+    requested.length = 0;
+    ingestCloudObservation('inc-goods-3', 'g-inc-1', new Date().toISOString());
+    const second = await sync();
+    assert.equal(second.status, 200);
+    const secondJson = (await second.json()) as SyncBody;
+    assert.equal(secondJson.syncMode, 'incremental');
+    assert.equal(secondJson.catalogUpdated, false);
+    assert.deepEqual(requested, ['/api/snapshot/prices?since='], '价格变动时绝不请求目录');
+    assert.equal(
+      (secondJson.imported as { observationsInserted: number }).observationsInserted >= 1,
+      true,
+    );
+
+    // 3. 目录新增 1 款：catalogVersion 变化 → 只拉 ?since= 增量并合并。
+    requested.length = 0;
+    insertCloudGame('g-inc-3', 'inc-three', '增量游戏 3', new Date(Date.now() + 1000).toISOString());
+    const third = await sync();
+    assert.equal(third.status, 200);
+    const thirdJson = (await third.json()) as SyncBody;
+    assert.equal(thirdJson.catalogUpdated, true);
+    const catalogCalls = requested.filter((entry) => entry.startsWith('/api/snapshot/catalog'));
+    assert.deepEqual(catalogCalls, ['/api/snapshot/catalog?since='], '只允许一次增量目录请求');
+    assert.equal(thirdJson.meta.catalogVersion, exportPriceSnapshot(cloudDb).catalogVersion);
+    assert.ok(thirdJson.stats.games >= 3);
+  } finally {
+    await runtime.close();
+    cloudDb.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop v2 sync falls back to legacy /api/snapshot on prices 404', async () => {
+  const dir = tmpDir();
+  const cloudDb = openDb(':memory:');
+  const now = new Date().toISOString();
+  cloudDb
+    .prepare(
+      `INSERT INTO games (id, slug, title_zh, title_original, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run('g-legacy-fallback', 'legacy-fallback', '旧服务端游戏', 'Legacy Game', now, now);
+  ingestObservations(cloudDb, [
+    {
+      goodsId: 'legacy-goods',
+      gameId: 'g-legacy-fallback',
+      title: '旧服务端游戏 港版',
+      listPrice: 299,
+      finalPrice: 259,
+      subsidy: true,
+      verifiedSubsidy: true,
+      source: 'activity',
+      observedAt: now,
+    },
+  ]);
+  const snapshot = exportPublicSnapshot(cloudDb);
+  cloudDb.close();
+
+  const calls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push(url);
+    if (url.endsWith('/api/snapshot/prices')) return new Response(null, { status: 404 });
+    return jsonResponse(snapshot, { etag: '"legacy-snapshot-etag"' });
+  }) as unknown as typeof fetch;
+
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-legacy-fallback',
+    cloudApiBase: 'https://cardradar.cc',
+    fetchImpl: mockFetch,
+  });
+  const headers = {
+    host: '127.0.0.1:18787',
+    authorization: 'Bearer tok-legacy-fallback',
+    'content-type': 'application/json',
+  };
+  try {
+    const res = await runtime.app.request('http://127.0.0.1:18787/api/local/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200, '旧服务端必须无缝回退而不是报错');
+    const json = (await res.json()) as {
+      notModified: boolean;
+      imported: { games: number; observationsInserted: number };
+      stats: { games: number };
+    };
+    assert.equal(json.notModified, false);
+    assert.equal(json.imported.games, 1);
+    assert.equal(json.imported.observationsInserted, 1);
+    assert.ok(json.stats.games >= 1);
+    assert.deepEqual(calls, [
+      'https://cardradar.cc/api/snapshot/prices',
+      'https://cardradar.cc/api/snapshot',
+    ]);
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, 'sync-meta.json'), 'utf8')) as {
+      snapshotEtag?: string;
+      lastCloudUrl?: string;
+    };
+    assert.equal(meta.snapshotEtag, '"legacy-snapshot-etag"');
+    assert.equal(meta.lastCloudUrl, 'https://cardradar.cc');
+  } finally {
+    await runtime.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('desktop media proxy caches covers on local disk and refuses traversal / non-image responses', async () => {
+  const dir = tmpDir();
+  const bundledDir = path.join(dir, 'bundled');
+  fs.mkdirSync(path.join(bundledDir, 'media'), { recursive: true });
+  fs.writeFileSync(path.join(bundledDir, 'media', 'bundled-cover.webp'), Buffer.from([1, 2, 3, 4]));
+  const imageBytes = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x02, 0x03]);
+  const calls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push(url);
+    if (url.endsWith('/media/evil.webp')) {
+      return new Response('<html>error</html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+    return new Response(imageBytes, {
+      status: 200,
+      headers: { 'content-type': 'image/webp', 'content-length': String(imageBytes.byteLength) },
+    });
+  }) as unknown as typeof fetch;
+
+  const runtime = createDesktopRuntime({
+    dataDir: dir,
+    dbPath: path.join(dir, 'local.db'),
+    authToken: 'tok-media',
+    cloudApiBase: 'https://cardradar.cc',
+    mediaDataDir: bundledDir,
+    fetchImpl: mockFetch,
+  });
+  const requestMedia = (filename: string) =>
+    runtime.app.request(`http://127.0.0.1:18787/media/${filename}`, {
+      headers: { host: '127.0.0.1:18787' },
+    });
+  const cachePath = path.join(dir, 'media-cache', 'zelda-sm.webp');
+
+  try {
+    // 内置图片优先：不消耗任何云端带宽。
+    const bundledRes = await requestMedia('bundled-cover.webp');
+    assert.equal(bundledRes.status, 200);
+    assert.equal(bundledRes.headers.get('x-cardradar-media-cache'), 'local');
+    assert.equal(calls.length, 0);
+
+    // 首次未命中：回源一次并原子落盘。
+    const first = await requestMedia('zelda-sm.webp');
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get('x-cardradar-media-cache'), 'miss');
+    assert.equal(first.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.deepEqual(Buffer.from(await first.arrayBuffer()), imageBytes);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0], 'https://cardradar.cc/media/zelda-sm.webp');
+    assert.equal(fs.existsSync(cachePath), true, '回源成功后必须落盘到 dataDir/media-cache/');
+    assert.deepEqual(fs.readFileSync(cachePath), imageBytes);
+
+    // 第二次：直接读本机磁盘，彻底不再调用 fetchImpl。
+    const second = await requestMedia('zelda-sm.webp');
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get('x-cardradar-media-cache'), 'hit');
+    assert.deepEqual(Buffer.from(await second.arrayBuffer()), imageBytes);
+    assert.equal(calls.length, 1, '本机命中后绝不再发起上游请求');
+
+    // 路径遍历 / 非图片后缀一律拒绝，且不触发回源。
+    const traversal = await requestMedia('..%2F..%2Fetc%2Fpasswd');
+    assert.ok([400, 404].includes(traversal.status), '路径遍历必须被拒绝');
+    const badExt = await requestMedia('evil.html');
+    assert.equal(badExt.status, 400);
+    assert.equal(calls.length, 1);
+
+    // 非 image/* 响应拒绝缓存。
+    const htmlRes = await requestMedia('evil.webp');
+    assert.equal(htmlRes.status, 502);
+    assert.equal((await htmlRes.json() as { error: string }).error, 'MEDIA_INVALID_CONTENT_TYPE');
+    assert.equal(fs.existsSync(path.join(dir, 'media-cache', 'evil.webp')), false);
   } finally {
     await runtime.close();
     fs.rmSync(dir, { recursive: true, force: true });

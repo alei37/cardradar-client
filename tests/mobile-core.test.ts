@@ -681,7 +681,7 @@ test('快照同步：ETag 304 不清空本地库，瞬时失败自动重试 3 �
   assert.equal(failed.ok, false);
   if (!failed.ok) assert.match(failed.error, /同步失败/);
 
-  // 非瞬时错误（404）不重试。
+  // 非瞬时错误（404）不重试：价格接口 404 后按约定回退旧 /api/snapshot，两次 404 后放弃。
   let notFoundAttempts = 0;
   const notFound: FetchLike = async () => {
     notFoundAttempts += 1;
@@ -693,7 +693,7 @@ test('快照同步：ETag 304 不清空本地库，瞬时失败自动重试 3 �
     retryDelayMs: 0,
   });
   assert.equal(missing.ok, false);
-  assert.equal(notFoundAttempts, 1);
+  assert.equal(notFoundAttempts, 2, '价格接口 404 后必须且只回退一次旧全量接口');
   assert.equal((await readSnapshotState(NOW)).gameCount, 2, '同步失败时保留旧快照');
 });
 
@@ -707,6 +707,274 @@ test('快照同步：结构非法直接拒绝，不污染本地库', async () =>
   assert.equal(result.ok, false);
   if (!result.ok) assert.match(result.error, /版本不受支持/);
   assert.equal((await readSnapshotState(NOW)).payload, null);
+});
+
+// ---------------------------------------------------------------------------
+// 3.1 v2 低带宽增量同步（价格 38KB + 目录按指纹按需拉取）
+// ---------------------------------------------------------------------------
+
+function v2PriceSnapshot(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    version: 2,
+    exportedAt: '2026-12-29T08:00:00.000Z',
+    catalogVersion: 'cat-v1',
+    gameCount: 2,
+    incremental: false,
+    since: null,
+    stats: { games: 2, observations: 1 },
+    observations: [observation()],
+    dailyBest: [],
+    fxRates: { HKD: 0.92 },
+    eshopPrices: [],
+    ...overrides,
+  };
+}
+
+function v2CatalogSnapshot(
+  games: Game[],
+  catalogVersion: string,
+  exportedAt = '2026-12-29T08:00:00.000Z',
+  since: string | null = null,
+): Record<string, unknown> {
+  return {
+    version: 2,
+    exportedAt,
+    catalogVersion,
+    incremental: since !== null,
+    since,
+    totalGames: games.length,
+    games,
+  };
+}
+
+test('快照同步 v2：首次同步拉价格 + 目录，写入 catalogVersion 与同步游标', async () => {
+  const calls: string[] = [];
+  const fetchImpl: FetchLike = async (url) => {
+    calls.push(url);
+    if (url.endsWith('/api/snapshot/prices')) return response(200, v2PriceSnapshot(), 'W/"prices-1"');
+    if (url.endsWith('/api/snapshot/catalog')) {
+      return response(
+        200,
+        v2CatalogSnapshot(
+          [makeGame('game-1', 'zelda', '塞尔达传说'), makeGame('game-2', 'mario', '超级马力欧')],
+          'cat-v1',
+        ),
+        'W/"catalog-1"',
+      );
+    }
+    return response(404, null);
+  };
+
+  const result = await syncSnapshotFromCloud({
+    cloudUrl: 'https://cardradar.cc/',
+    fetchImpl,
+    retryDelayMs: 0,
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok || result.notModified) return;
+  assert.equal(result.games, 2);
+  assert.equal(result.offers, 1);
+  assert.equal(result.catalogFetched, true);
+  assert.deepEqual(calls, [
+    'https://cardradar.cc/api/snapshot/prices',
+    'https://cardradar.cc/api/snapshot/catalog',
+  ]);
+
+  const state = await readSnapshotState(NOW);
+  assert.equal(state.payload?.version, 1, '本机内部结构必须保持 version=1');
+  assert.equal(state.gameCount, 2);
+  assert.equal(state.offers.length, 1);
+  assert.equal(state.catalogVersion, 'cat-v1');
+  assert.equal(state.catalogSyncedAt, '2026-12-29T08:00:00.000Z');
+  assert.equal(state.pricesSyncedAt, '2026-12-29T08:00:00.000Z');
+  assert.equal(state.etag, 'W/"prices-1"');
+});
+
+test('快照同步 v2：目录指纹未变时只拉价格，绝不再请求 /api/snapshot/catalog', async () => {
+  const firstFetch: FetchLike = async (url) => {
+    if (url.endsWith('/api/snapshot/prices')) return response(200, v2PriceSnapshot(), 'W/"prices-1"');
+    return response(
+      200,
+      v2CatalogSnapshot(
+        [makeGame('game-1', 'zelda', '塞尔达传说'), makeGame('game-2', 'mario', '超级马力欧')],
+        'cat-v1',
+      ),
+      'W/"catalog-1"',
+    );
+  };
+  const first = await syncSnapshotFromCloud({
+    cloudUrl: 'https://cardradar.cc',
+    fetchImpl: firstFetch,
+    retryDelayMs: 0,
+  });
+  assert.equal(first.ok, true);
+
+  const calls: string[] = [];
+  const secondFetch: FetchLike = async (url) => {
+    calls.push(url);
+    if (url.endsWith('/api/snapshot/prices')) {
+      return response(
+        200,
+        v2PriceSnapshot({
+          exportedAt: '2026-12-29T09:00:00.000Z',
+          observations: [observation({ goodsId: 'g9', finalPrice: 250 })],
+        }),
+        'W/"prices-2"',
+      );
+    }
+    // 目录接口一旦被请求就说明“零目录流量”回归失败。
+    return response(500, null);
+  };
+  const second = await syncSnapshotFromCloud({
+    cloudUrl: 'https://cardradar.cc',
+    fetchImpl: secondFetch,
+    retryDelayMs: 0,
+  });
+  assert.equal(second.ok, true);
+  if (!second.ok || second.notModified) return;
+  assert.equal(second.catalogFetched, false);
+  assert.deepEqual(calls, ['https://cardradar.cc/api/snapshot/prices']);
+
+  const state = await readSnapshotState(NOW);
+  assert.equal(state.gameCount, 2, '目录指纹一致时保留本机游戏列表');
+  assert.equal(state.catalogVersion, 'cat-v1');
+  assert.equal(state.catalogSyncedAt, '2026-12-29T08:00:00.000Z', '未拉目录时游标不得前移');
+  assert.equal(state.pricesSyncedAt, '2026-12-29T09:00:00.000Z');
+  assert.equal(state.offers[0]?.finalPrice, 250);
+});
+
+test('快照同步 v2：catalogVersion 变化时只拉增量目录并按 id 幂等合并', async () => {
+  await writeSnapshotPayload(snapshot(), 'W/"prices-1"', '2026-12-29T08:00:00.000Z', {
+    catalogVersion: 'cat-v1',
+    catalogSyncedAt: '2026-12-28T00:00:00.000Z',
+    pricesSyncedAt: '2026-12-29T08:00:00.000Z',
+  });
+
+  const calls: string[] = [];
+  const fetchImpl: FetchLike = async (url) => {
+    calls.push(url);
+    if (url.endsWith('/api/snapshot/prices')) {
+      return response(
+        200,
+        v2PriceSnapshot({
+          catalogVersion: 'cat-v2',
+          gameCount: 3,
+          exportedAt: '2026-12-29T10:00:00.000Z',
+          observations: [observation({ goodsId: 'g3', gameId: 'game-3', finalPrice: 240 })],
+        }),
+        'W/"prices-2"',
+      );
+    }
+    if (url.includes('/api/snapshot/catalog?since=')) {
+      return response(
+        200,
+        v2CatalogSnapshot(
+          [
+            makeGame('game-1', 'zelda', '塞尔达传说 王国之泪'),
+            makeGame('game-3', 'splatoon', '斯普拉遁 3'),
+          ],
+          'cat-v2',
+          '2026-12-29T10:00:00.000Z',
+          '2026-12-28T00:00:00.000Z',
+        ),
+        'W/"catalog-2"',
+      );
+    }
+    return response(500, null);
+  };
+
+  const result = await syncSnapshotFromCloud({
+    cloudUrl: 'https://cardradar.cc',
+    fetchImpl,
+    retryDelayMs: 0,
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok || result.notModified) return;
+  assert.equal(result.games, 3);
+  assert.deepEqual(calls, [
+    'https://cardradar.cc/api/snapshot/prices',
+    'https://cardradar.cc/api/snapshot/catalog?since=2026-12-28T00%3A00%3A00.000Z',
+  ]);
+
+  const state = await readSnapshotState(NOW);
+  assert.deepEqual(
+    state.payload?.games.map((game) => game.id),
+    ['game-1', 'game-2', 'game-3'],
+    '已有游戏原位保留并更新，新游戏追加',
+  );
+  assert.equal(state.payload?.games[0]?.titleZh, '塞尔达传说 王国之泪');
+  assert.equal(state.catalogVersion, 'cat-v2');
+  assert.equal(state.catalogSyncedAt, '2026-12-29T10:00:00.000Z');
+});
+
+test('快照同步：v2 价格接口 404 时无缝回退旧 /api/snapshot 全量', async () => {
+  const calls: string[] = [];
+  const fetchImpl: FetchLike = async (url) => {
+    calls.push(url);
+    if (url.endsWith('/api/snapshot/prices')) return response(404, null);
+    if (url.endsWith('/api/snapshot')) return response(200, snapshot(), 'W/"legacy-1"');
+    return response(500, null);
+  };
+
+  const result = await syncSnapshotFromCloud({
+    cloudUrl: 'https://cardradar.cc',
+    fetchImpl,
+    retryDelayMs: 0,
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok || result.notModified) return;
+  assert.equal(result.games, 2);
+  assert.equal(result.etag, 'W/"legacy-1"');
+  assert.deepEqual(calls, [
+    'https://cardradar.cc/api/snapshot/prices',
+    'https://cardradar.cc/api/snapshot',
+  ]);
+
+  const state = await readSnapshotState(NOW);
+  assert.equal(state.gameCount, 2);
+  assert.equal(state.offers.length, 2);
+  assert.equal(state.catalogVersion, null, '旧接口没有目录指纹');
+});
+
+test('快照同步 v2：价格接口 304 直接返回，不动本地库也不请求目录', async () => {
+  await writeSnapshotPayload(snapshot(), 'W/"prices-1"', '2026-12-29T08:00:00.000Z', {
+    catalogVersion: 'cat-v1',
+    catalogSyncedAt: '2026-12-29T08:00:00.000Z',
+    pricesSyncedAt: '2026-12-29T08:00:00.000Z',
+  });
+
+  const calls: string[] = [];
+  const fetchImpl: FetchLike = async (url) => {
+    calls.push(url);
+    return response(304, null, 'W/"prices-1"');
+  };
+  const result = await syncSnapshotFromCloud({
+    cloudUrl: 'https://cardradar.cc',
+    fetchImpl,
+    retryDelayMs: 0,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.notModified, true);
+  assert.deepEqual(calls, ['https://cardradar.cc/api/snapshot/prices']);
+
+  const state = await readSnapshotState(NOW);
+  assert.equal(state.gameCount, 2);
+  assert.equal(state.catalogVersion, 'cat-v1');
+  assert.equal(state.pricesSyncedAt, '2026-12-29T08:00:00.000Z');
+});
+
+test('封面永久缓存：CoverImage 走 CacheStorage（命中零网络 / 未命中后台补齐 / 卸载释放）', () => {
+  const shared = readRepoFile('apps/mobile/src/views/shared.tsx');
+  assert.match(shared, /cardradar-covers-v1/, '缓存名必须固定为 cardradar-covers-v1');
+  assert.match(shared, /globalThis as \{ caches\?:/, '必须通过 globalThis 探测 caches，兼容无 CacheStorage 环境');
+  assert.match(shared, /cache\.match\(url\)/);
+  assert.match(shared, /URL\.createObjectURL\(blob\)/);
+  assert.match(shared, /cache\.put\(url, response\)/);
+  assert.match(shared, /fetch\(url, \{ mode: 'cors' \}\)/);
+  assert.match(shared, /if \(!cached\) void storeCoverInCache\(storage, url\)/, '未命中先直连展示，再后台补齐缓存');
+  assert.match(shared, /URL\.revokeObjectURL\(objectUrl\)/, '卸载 / 换图时必须释放 object URL');
+  assert.match(shared, /cancelled = true;[\s\S]{0,120}?URL\.revokeObjectURL\(objectUrl\)/);
+  assert.match(shared, /src=\{cachedUrl \?\? url\}/, '命中缓存时用 blob URL 渲染，零网络请求');
 });
 
 // ---------------------------------------------------------------------------
@@ -1082,6 +1350,30 @@ test('原生契约：PriceWatchWorker / PriceWatchPlugin 默认云端地址与 S
   const validated = plugin.match(/PriceWatchWorker\.isSafeWebhookUrl\(cloudUrl\)/g) ?? [];
   assert.ok(validated.length >= 2, 'syncWatchConfig 与 runCheckNow 都要校验 cloudUrl');
   assert.match(plugin, /KEY_CLOUD_URL, cloudUrl/);
+});
+
+test('原生契约：PriceWatchWorker 优先低带宽价格接口、缓存目录指纹并 404 回退旧快照', () => {
+  const worker = nativeSource('PriceWatchWorker.kt');
+  // 接口路径与轻索引缓存键
+  assert.match(worker, /PRICE_SNAPSHOT_PATH = "\/api\/snapshot\/prices"/);
+  assert.match(worker, /CATALOG_SNAPSHOT_PATH = "\/api\/snapshot\/catalog"/);
+  assert.match(worker, /const val KEY_CATALOG_VERSION = "catalogVersion"/);
+  assert.match(worker, /const val KEY_CATALOG_INDEX = "catalogIndex"/);
+  assert.match(worker, /GameRef\(val slug: String, val titleZh: String\)/, '轻索引只存 slug / titleZh');
+
+  // 后台盯价先拉 38KB 价格快照；目录只在指纹变化或本机无索引时拉一次
+  assert.match(worker, /fetchJson\(priceSnapshotEndpoint\(cloudUrl\), etag\)/);
+  assert.match(worker, /bodyCatalogVersion != index\.version/);
+  assert.match(worker, /catalogSnapshotEndpoint\(cloudUrl, since\)/);
+  assert.match(worker, /mergeCatalogIndex\(cached, catalogGames\)/, '增量目录必须按 id 幂等合并');
+
+  // 老服务端 404 时无缝回退旧 /api/snapshot
+  assert.match(worker, /HTTP_NOT_FOUND\)[\s\S]{0,400}?fetchJson\(snapshotEndpoint\(cloudUrl\), etag\)/);
+
+  // 安全契约不回退
+  assert.match(worker, /MAX_REDIRECTS = 3/);
+  assert.match(worker, /isSafeWebhookUrl\(nextUrl\)/);
+  assert.match(worker, /private fun fetchJson\(endpoint: String, etag: String\?\)/);
 });
 
 test('跨层契约：PddWebView 结果字段与 CouponsView 消费方式不回退', () => {

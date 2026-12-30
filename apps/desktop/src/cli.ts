@@ -17,13 +17,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
-import { importPublicSnapshot, type PublicSnapshot } from '@cardradar/local-db';
+import { type SnapshotImportResult } from '@cardradar/local-db';
 import { forceKillDesktopBrowsers } from './pdd-browser-adapter.js';
 import {
   createDesktopRuntime,
   normalizeCloudApiBase,
-  readSyncMeta,
-  writeSyncMeta,
 } from './sidecar.js';
 
 // Node 22+ 通过 NODE_USE_ENV_PROXY 读取系统 HTTP(S)_PROXY；必须在首次网络请求前设置，
@@ -435,44 +433,44 @@ async function main(): Promise<void> {
 
   if (args.sync) {
     try {
-      // ETag 优化：上次同步记录的 ETag 与当前云端地址一致时带上 If-None-Match，
-      // 云端返回 304 就跳过本地 SQLite 重导。
-      const syncMeta = readSyncMeta(runtime.syncMetaPath);
-      const ifNoneMatch =
-        syncMeta.lastCloudUrl === runtime.cloudApiBase && syncMeta.snapshotEtag
-          ? syncMeta.snapshotEtag
-          : null;
-      const res = await fetch(`${runtime.cloudApiBase}/api/snapshot`, {
+      // 启动同步复用工作台同一个 `/api/local/sync`：增量价格、目录按需、304、重试与
+      // SSRF 防护全部由 sidecar 统一实现，CLI 不再自己拼请求。
+      const res = await runtime.app.request('http://127.0.0.1/api/local/sync', {
+        method: 'POST',
         headers: {
-          accept: 'application/json',
-          ...(ifNoneMatch ? { 'if-none-match': ifNoneMatch } : {}),
+          host: '127.0.0.1',
+          authorization: `Bearer ${runtime.authToken}`,
+          'content-type': 'application/json',
         },
-        signal: AbortSignal.timeout(30_000),
+        body: '{}',
       });
-      if (res.status === 304 && ifNoneMatch) {
-        console.log('[desktop] 云端快照未变化（HTTP 304），跳过本地 SQLite 重导');
-      } else if (!res.ok) {
-        console.warn(`[desktop] 启动同步失败：云端快照请求返回 HTTP ${res.status}`);
+      const payload = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        notModified?: boolean;
+        imported?: SnapshotImportResult | null;
+        catalogUpdated?: boolean;
+        syncMode?: string;
+        stats?: { games?: number };
+        error?: string;
+        message?: string;
+      } | null;
+      if (!res.ok) {
+        console.warn(
+          `[desktop] 启动同步失败：${payload?.message ?? `云端同步接口返回 HTTP ${res.status}`}`,
+        );
+      } else if (payload?.notModified) {
+        console.log('[desktop] 云端价格快照未变化（HTTP 304），已跳过本地 SQLite 重导');
+      } else if (!payload?.imported) {
+        console.warn('[desktop] 启动同步失败：同步结果缺少 imported 字段');
       } else {
-        let snapshot: PublicSnapshot;
-        try {
-          snapshot = (await res.json()) as PublicSnapshot;
-        } catch {
-          throw new Error('云端快照不是合法的 JSON');
-        }
-        if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.games)) {
-          console.warn('[desktop] 启动同步失败：云端快照格式不兼容');
-        } else {
-          const imported = importPublicSnapshot(runtime.db, snapshot);
-          writeSyncMeta(runtime.syncMetaPath, {
-            lastCloudUrl: runtime.cloudApiBase,
-            snapshotExportedAt: snapshot.exportedAt,
-            snapshotEtag: res.headers.get('etag'),
-          });
-          console.log(
-            `[desktop] 已同步云端快照：games=${imported.games}, obs=${imported.observationsInserted}, eshop=${imported.eshopUpserted}`,
-          );
-        }
+        const imported = payload.imported;
+        console.log(
+          `[desktop] 已同步云端快照（${payload.syncMode ?? 'full'}）：games=${
+            payload.stats?.games ?? imported.games
+          }, obs=${imported.observationsInserted}, eshop=${imported.eshopUpserted}, catalogUpdated=${
+            payload.catalogUpdated === true ? 'yes' : 'no'
+          }`,
+        );
       }
     } catch (error) {
       console.warn(`[desktop] 启动同步失败（可稍后在工作台手动重试）：${(error as Error).message}`);
